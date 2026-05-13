@@ -16,17 +16,18 @@ def _resolve_target_arch() -> str | None:
 
 
 target_arch = _resolve_target_arch()
+datas = [
+    ('img/icon.ico', 'img'),
+
+]
+if os.path.isdir('bin'):
+    datas.append(('bin', 'bin'))
 
 a = Analysis(
     ['mtproxy_gui.py'],
     pathex=[],
     binaries=[],
-    datas=(
-        [
-            ('img/icon.ico', 'img'),
-
-        ]
-    ),
+    datas=datas,
     hiddenimports=(
         [
             'PySide6',
@@ -35,6 +36,11 @@ a = Analysis(
             'PySide6.QtWidgets',
             'telethon',
             'cryptography',
+            'mtproxy_tg_ws',
+            'mtproxy_tg_ws.tg_ws_proxy',
+            'mtproxy_tg_ws.raw_websocket',
+            'mtproxy_tg_ws.fake_tls',
+            'mtproxy_tg_ws.bridge',
             'PIL',
             'PIL.Image',
             'objc',
