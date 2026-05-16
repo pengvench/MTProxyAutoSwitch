@@ -19,6 +19,7 @@ target_arch = _resolve_target_arch()
 datas = [
     ('img/icon.ico', 'img'),
 
+    ('telegram_proxy_collector_seed.txt', '.'),
 ]
 if os.path.isdir('bin'):
     datas.append(('bin', 'bin'))
