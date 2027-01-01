@@ -33,6 +33,8 @@ class TgWsProxyRuntimeConfig:
     cfproxy_priority: bool = True
     cfproxy_user_domain: str = ""
     cfproxy_worker_domain: str = ""
+    cfproxy_h2_media: bool = True
+    disable_secure: bool = False
     force_test_dc: bool = False
     fake_tls_domain: str = ""
     proxy_protocol: bool = False
@@ -141,9 +143,12 @@ class TgWsProxyServer:
         proxy_config.dc_redirects = parse_dc_ip_list(list(cfg.dc_ip or []))
         proxy_config.buffer_size = max(4, int(cfg.buf_kb or 256)) * 1024
         proxy_config.pool_size = max(0, int(cfg.pool_size or 4))
+        proxy_config.cfproxy_priority = bool(cfg.cfproxy_priority)
         proxy_config.fallback_cfproxy = bool(cfg.cfproxy_enabled)
         proxy_config.cfproxy_user_domains = coerce_domain_list(cfg.cfproxy_user_domain)
         proxy_config.cfproxy_worker_domains = coerce_domain_list(cfg.cfproxy_worker_domain)
+        proxy_config.cfproxy_h2_media = bool(cfg.cfproxy_h2_media)
+        proxy_config.disable_secure = bool(cfg.disable_secure)
         proxy_config.force_test_dc = bool(cfg.force_test_dc)
         proxy_config.fake_tls_domain = str(cfg.fake_tls_domain or "").strip()
         proxy_config.proxy_protocol = bool(cfg.proxy_protocol)

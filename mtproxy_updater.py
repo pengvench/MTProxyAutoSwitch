@@ -14,7 +14,7 @@ from typing import Callable
 
 from mtproxy_net import create_verified_ssl_context
 
-APP_VERSION = "1.6"
+APP_VERSION = "2.0.1"
 APP_PUBLIC_VERSION = APP_VERSION
 GITHUB_REPO = "pengvench/MTProxyAutoSwitch"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -24,6 +24,14 @@ WINDOWS_ARCHIVE_ASSET_CANDIDATES = ("MTProxyAutoSwitch.zip", "MTProxyAutoSwitchP
 MACOS_INSTALLER_ASSET_CANDIDATES = ("MTProxyAutoSwitch.pkg",)
 MACOS_ARCHIVE_ASSET_CANDIDATES = ("MTProxyAutoSwitch.dmg",)
 USER_AGENT = f"MTProxyAutoSwitchUpdater/{APP_VERSION}"
+WINDOWS_PROCESS_NAMES = ("MTProxyAutoSwitch.exe", "MTProxyAutoSwitchPublic.exe")
+# Другие VPN-клиенты тоже используют xray.exe и sing-box.exe.
+# Дочерние процессы останавливает собственный runtime.
+UPDATER_PROCESS_KILL_NAMES = WINDOWS_PROCESS_NAMES
+# Сколько секунд скрипт обновления ждёт самостоятельного выхода приложения
+# (в режиме обновления приложение закрывается быстро и само).
+APP_EXIT_WAIT_SECONDS = 30
+
 URLLIB_SSL_CONTEXT = create_verified_ssl_context()
 WINDOWS_DEFAULT_INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Programs" / "MTProxy AutoSwitch"
 
@@ -283,28 +291,90 @@ def _prepare_macos_update(*, asset: ReleaseAsset, asset_path: Path) -> tuple[Pat
     return script_path, kind
 
 
+def _windows_wait_for_app_exit(app_process_names: str) -> str:
+    """Блок ожидания самостоятельного выхода приложения.
+
+    Раньше скрипт слепо спал 2 секунды и делал `taskkill /t`: приложение
+    закрывалось дольше 2 секунд (join потоков + остановка рантайма),
+    taskkill с флагом /t убивал дерево процесса приложения ВКЛЮЧАЯ
+    сам cmd.exe со скриптом обновления (он запущен как дочерний процесс
+    приложения) — скрипт умирал на этой строке, установщик никогда
+    не запускался. Теперь ждём фактического выхода процесса.
+    """
+    return (
+        "rem --- Wait for the app to exit by itself (update mode) ---\n"
+        "set /a WAIT_COUNT=0\n"
+        ":wait_loop\n"
+        "set \"STILL_RUNNING=\"\n"
+        f"for %%P in ({app_process_names}) do (\n"
+        "    tasklist /FI \"IMAGENAME eq %%P\" 2>nul | find /I \"%%P\" >nul 2>&1 && set \"STILL_RUNNING=1\"\n"
+        ")\n"
+        "if not defined STILL_RUNNING goto app_closed\n"
+        "set /a WAIT_COUNT+=1\n"
+        f"if %WAIT_COUNT% GEQ {APP_EXIT_WAIT_SECONDS} goto force_kill\n"
+        "ping -n 2 127.0.0.1 >nul\n"
+        "goto wait_loop\n"
+        ":force_kill\n"
+        "echo [%time%] app still running, force close >> \"%LOGFILE%\"\n"
+        ":app_closed\n"
+    )
+
+
+def _windows_kill_leftovers(process_names: str) -> str:
+    """Убийство остатков процессов ПО ИМЕНИ — строго без флага /t.
+
+    /t убивает всё дерево процесса, а этот скрипт сам является ребёнком
+    приложения: /t убивал бы и его самого (см. _windows_wait_for_app_exit).
+    """
+    return (
+        "rem --- Kill leftovers BY NAME. NEVER use /T here: this script is a\n"
+        "rem --- child of the app and /T would kill the updater itself ---\n"
+        f"for %%P in ({process_names}) do taskkill /f /im \"%%P\" >nul 2>&1\n"
+        "ping -n 2 127.0.0.1 >nul\n"
+        f"for %%P in ({process_names}) do taskkill /f /im \"%%P\" >nul 2>&1\n"
+        "echo [%time%] application closed >> \"%LOGFILE%\"\n"
+    )
+
+
 def _build_archive_update_script(*, source_dir: Path, install_dir: Path, exe_name: str) -> str:
     src = str(source_dir.resolve())
     dst = str(install_dir.resolve())
     exe = str((install_dir / exe_name).resolve())
     internal_dir = str((install_dir / "_internal").resolve())
+    app_names = " ".join(WINDOWS_PROCESS_NAMES)
+    kill_names = " ".join(UPDATER_PROCESS_KILL_NAMES)
     return (
         "@echo off\n"
-        "setlocal\n"
-        "timeout /t 3 /nobreak >nul\n"
-        f'taskkill /f /im "{exe_name}" /t >nul 2>&1\n'
-        "timeout /t 2 /nobreak >nul\n"
-        f'robocopy "{src}" "{dst}" /E /R:10 /W:3 /NFL /NDL /NJH /NJS /NP /XD "updates" >nul\n'
-        "if %errorlevel% leq 7 (\n"
-        f'    if not exist "{exe}" echo Update failed: missing executable >> "%~dp0update_error.log"\n'
-        f'    if not exist "{internal_dir}" echo Update failed: missing _internal dir >> "%~dp0update_error.log"\n'
-        f'    if exist "{exe}" if exist "{internal_dir}" start "" /d "{dst}" "{exe}"\n'
+        "setlocal EnableExtensions\n"
+        "set \"LOGFILE=%~dp0update_log.txt\"\n"
+        "echo [%date% %time%] archive update started >> \"%LOGFILE%\"\n"
+        + _windows_wait_for_app_exit(app_names)
+        + _windows_kill_leftovers(kill_names)
+        + "echo [%time%] replacing application files >> \"%LOGFILE%\"\n"
+        f"rd /s /q \"{dst}\\_internal\" >> \"%LOGFILE%\" 2>&1\n"
+        f"for %%F in (\"{dst}\\*.exe\") do del /f /q \"%%F\" >> \"%LOGFILE%\" 2>&1\n"
+        f"robocopy \"{src}\" \"{dst}\" /E /R:10 /W:3 /NFL /NDL /NJH /NJS /NP /XD \"updates\" >> \"%LOGFILE%\" 2>&1\n"
+        "set _rc=%errorlevel%\n"
+        "echo [%time%] robocopy exit code %_rc% >> \"%LOGFILE%\"\n"
+        "if %_rc% LEQ 7 (\n"
+        f"    if exist \"{exe}\" (\n"
+        f"        if exist \"{internal_dir}\" (\n"
+        "            echo [%time%] starting updated app >> \"%LOGFILE%\"\n"
+        f"            start \"\" /d \"{dst}\" \"{exe}\"\n"
+        "        ) else (\n"
+        "            echo [%time%] ERROR missing _internal dir >> \"%LOGFILE%\"\n"
+        "        )\n"
+        "    ) else (\n"
+        "        echo [%time%] ERROR missing executable >> \"%LOGFILE%\"\n"
+        "    )\n"
         ") else (\n"
-        '    echo Update failed with robocopy error %errorlevel% >> "%~dp0update_error.log"\n'
+        "    echo [%time%] ERROR robocopy failed >> \"%LOGFILE%\"\n"
         ")\n"
-        'del "%~f0"\n'
+        "del \"%~f0\"\n"
         "endlocal\n"
     )
+
+
 
 
 def _build_windows_installer_update_script(*, installer_path: Path, install_dir: Path, state_dir: Path) -> str:
@@ -314,29 +384,44 @@ def _build_windows_installer_update_script(*, installer_path: Path, install_dir:
     target_dir = str(_resolve_windows_target_install_dir(install_dir))
     exe_name = _detect_executable_name(install_dir)
     target_exe = str((Path(target_dir) / exe_name).resolve())
+    app_names = " ".join(WINDOWS_PROCESS_NAMES)
+    kill_names = " ".join(UPDATER_PROCESS_KILL_NAMES)
     return (
         "@echo off\n"
-        "setlocal\n"
-        f'set "INSTALLER={installer}"\n'
-        f'set "CURRENT_INSTALL={current_install}"\n'
-        f'set "STATE_ROOT={state_root}"\n'
-        f'set "TARGET_DIR={target_dir}"\n'
-        f'set "TARGET_EXE={target_exe}"\n'
-        "timeout /t 2 /nobreak >nul\n"
-        f'taskkill /f /im "{exe_name}" /t >nul 2>&1\n'
-        "timeout /t 1 /nobreak >nul\n"
-        'if not exist "%STATE_ROOT%" mkdir "%STATE_ROOT%" >nul 2>&1\n'
-        'if not exist "%STATE_ROOT%\\config.json" if exist "%CURRENT_INSTALL%\\config.json" copy /Y "%CURRENT_INSTALL%\\config.json" "%STATE_ROOT%\\config.json" >nul 2>&1\n'
-        'if not exist "%STATE_ROOT%\\.env" if exist "%CURRENT_INSTALL%\\.env" copy /Y "%CURRENT_INSTALL%\\.env" "%STATE_ROOT%\\.env" >nul 2>&1\n'
-        'if exist "%CURRENT_INSTALL%\\list" if not exist "%STATE_ROOT%\\list" robocopy "%CURRENT_INSTALL%\\list" "%STATE_ROOT%\\list" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul\n'
-        'if exist "%CURRENT_INSTALL%\\data" if not exist "%STATE_ROOT%\\data" robocopy "%CURRENT_INSTALL%\\data" "%STATE_ROOT%\\data" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul\n'
-        'if exist "%CURRENT_INSTALL%\\mtproxy_output" if not exist "%STATE_ROOT%\\mtproxy_output" robocopy "%CURRENT_INSTALL%\\mtproxy_output" "%STATE_ROOT%\\mtproxy_output" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul\n'
-        'if exist "%CURRENT_INSTALL%\\app_state" if not exist "%STATE_ROOT%\\app_state" robocopy "%CURRENT_INSTALL%\\app_state" "%STATE_ROOT%\\app_state" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul\n'
+        "setlocal EnableExtensions\n"
+        "set \"LOGFILE=%~dp0update_log.txt\"\n"
+        "echo [%date% %time%] installer update started >> \"%LOGFILE%\"\n"
+        f"set \"INSTALLER={installer}\"\n"
+        f"set \"CURRENT_INSTALL={current_install}\"\n"
+        f"set \"STATE_ROOT={state_root}\"\n"
+        f"set \"TARGET_DIR={target_dir}\"\n"
+        f"set \"TARGET_EXE={target_exe}\"\n"
+        "echo [%date% %time%] install dir: %CURRENT_INSTALL% >> \"%LOGFILE%\"\n"
+        "echo [%date% %time%] target dir: %TARGET_DIR% >> \"%LOGFILE%\"\n"
+        + _windows_wait_for_app_exit(app_names)
+        + _windows_kill_leftovers(kill_names)
+        + "echo [%time%] migrating user state >> \"%LOGFILE%\"\n"
+        'if not exist "%STATE_ROOT%" mkdir "%STATE_ROOT%" >> "%LOGFILE%" 2>&1\n'
+        'if not exist "%STATE_ROOT%\\config.json" if exist "%CURRENT_INSTALL%\\config.json" copy /Y "%CURRENT_INSTALL%\\config.json" "%STATE_ROOT%\\config.json" >> "%LOGFILE%" 2>&1\n'
+        'if not exist "%STATE_ROOT%\\.env" if exist "%CURRENT_INSTALL%\\.env" copy /Y "%CURRENT_INSTALL%\\.env" "%STATE_ROOT%\\.env" >> "%LOGFILE%" 2>&1\n'
+        'if exist "%CURRENT_INSTALL%\\list" if not exist "%STATE_ROOT%\\list" robocopy "%CURRENT_INSTALL%\\list" "%STATE_ROOT%\\list" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOGFILE%" 2>&1\n'
+        'if exist "%CURRENT_INSTALL%\\data" if not exist "%STATE_ROOT%\\data" robocopy "%CURRENT_INSTALL%\\data" "%STATE_ROOT%\\data" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOGFILE%" 2>&1\n'
+        'if exist "%CURRENT_INSTALL%\\mtproxy_output" if not exist "%STATE_ROOT%\\mtproxy_output" robocopy "%CURRENT_INSTALL%\\mtproxy_output" "%STATE_ROOT%\\mtproxy_output" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOGFILE%" 2>&1\n'
+        'if exist "%CURRENT_INSTALL%\\app_state" if not exist "%STATE_ROOT%\\app_state" robocopy "%CURRENT_INSTALL%\\app_state" "%STATE_ROOT%\\app_state" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOGFILE%" 2>&1\n'
+        "echo [%time%] running installer >> \"%LOGFILE%\"\n"
         'start /wait "" "%INSTALLER%" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CURRENTUSER /DIR="%TARGET_DIR%"\n'
-        'if exist "%TARGET_EXE%" start "" /d "%TARGET_DIR%" "%TARGET_EXE%"\n'
+        "set INSTALL_RC=%errorlevel%\n"
+        "echo [%time%] installer exit code %INSTALL_RC% >> \"%LOGFILE%\"\n"
+        'if exist "%TARGET_EXE%" (\n'
+        "    echo [%time%] starting updated app >> \"%LOGFILE%\"\n"
+        '    start "" /d "%TARGET_DIR%" "%TARGET_EXE%"\n'
+        ') else (\n'
+        "    echo [%time%] ERROR installer did not produce executable >> \"%LOGFILE%\"\n"
+        ')\n'
         'del "%~f0"\n'
         "endlocal\n"
     )
+
 
 
 def _build_macos_update_script(*, asset_path: Path) -> str:
@@ -414,6 +499,20 @@ def _select_release_asset(release: ReleaseInfo, *, platform_name: str) -> Releas
 
 
 def _candidate_assets_for_platform(release: ReleaseInfo, *, platform_name: str) -> list[ReleaseAsset]:
+    """Ассеты релиза, подходящие платформе, в порядке приоритета.
+
+    Раньше в конце был безусловный catch-all: в кандидаты попадали ЛЮБЫЕ
+    файлы релиза, включая несовместимые с платформой (.dmg на Windows).
+    Скрипт обновления мог скачать бесполезный ассет и упасть с
+    «unsupported_windows_asset». Теперь — только подходящие по суффиксу.
+    """
+    if platform_name == "win32":
+        suffixes = (".exe", ".zip")
+    elif platform_name == "darwin":
+        suffixes = (".pkg", ".dmg")
+    else:
+        suffixes = (".zip",)
+
     assets = list(release.assets)
     ordered: list[ReleaseAsset] = []
     seen: set[str] = set()
@@ -426,12 +525,6 @@ def _candidate_assets_for_platform(release: ReleaseInfo, *, platform_name: str) 
                     continue
                 seen.add(asset.name)
                 ordered.append(asset)
-    if platform_name == "win32":
-        suffixes = (".exe", ".zip")
-    elif platform_name == "darwin":
-        suffixes = (".pkg", ".dmg")
-    else:
-        suffixes = (".zip",)
     for suffix in suffixes:
         for asset in assets:
             if not asset.name.lower().endswith(suffix):
@@ -440,11 +533,6 @@ def _candidate_assets_for_platform(release: ReleaseInfo, *, platform_name: str) 
                 continue
             seen.add(asset.name)
             ordered.append(asset)
-    for asset in assets:
-        if asset.name in seen:
-            continue
-        seen.add(asset.name)
-        ordered.append(asset)
     return ordered
 
 

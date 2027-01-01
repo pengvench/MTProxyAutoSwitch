@@ -6,6 +6,10 @@ cd /d "%~dp0"
 set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python312\python.exe"
 if not exist "%PYTHON_EXE%" set "PYTHON_EXE=python"
 
+if exist ".venv\Scripts\python.exe" set "PYTHON_EXE=.venv\Scripts\python.exe"
+"%PYTHON_EXE%" prepare_cores.py
+if errorlevel 1 exit /b 1
+
 "%PYTHON_EXE%" -m pip install --upgrade -r requirements.txt
 if errorlevel 1 exit /b 1
 

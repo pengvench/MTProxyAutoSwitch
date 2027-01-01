@@ -1,2 +1,2 @@
-﻿Xray-core v26.3.27 https://github.com/XTLS/Xray-core/releases/tag/v26.3.27
-sing-box v1.13.11 https://github.com/SagerNet/sing-box/releases/tag/v1.13.11
+Xray-core v26.12.31 https://github.com/XTLS/Xray-core/releases/tag/v26.12.31
+sing-box v1.14.13 https://github.com/SagerNet/sing-box/releases/tag/v1.14.13

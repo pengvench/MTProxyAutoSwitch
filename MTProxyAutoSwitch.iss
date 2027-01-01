@@ -1,6 +1,7 @@
 #define MyAppName "MTProxy AutoSwitch"
 #define MyAppExeName "MTProxyAutoSwitch.exe"
-#define MyAppVersion "1.6"
+#define MyAppVersion "2.0.1"
+
 #define MyAppPublisher "pengvench"
 #define MyAppURL "https://github.com/pengvench/MTProxyAutoSwitch"
 #define MyAppId "MTProxyAutoSwitch"
@@ -36,6 +37,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "startmenuicon"; Description: "Создать ярлык в меню ""Пуск"""; Flags: checkedonce
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
+Name: "autostart"; Description: "Запускать свёрнутым вместе с Windows"; Flags: unchecked
+
 [Files]
 Source: "release-public\portable\MTProxyAutoSwitch\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
@@ -45,6 +48,9 @@ Source: "config.template.json"; DestDir: "{app}"; DestName: "config.template.jso
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: startmenuicon
 Name: "{group}\Удалить {#MyAppName}"; Filename: "{uninstallexe}"; Tasks: startmenuicon
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MTProxyAutoSwitch"; ValueData: """{app}\{#MyAppExeName}"" --autostart"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}"; Flags: nowait postinstall skipifsilent

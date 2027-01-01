@@ -36,3 +36,42 @@ _agent/
 _dump_all.txt
 _dump_head.txt
 
+
+# Local sessions, credentials and generated network reports
+*.session-*
+*.log.*
+*.bak
+*.key
+*.pfx
+*.pem
+*.kys
+app_state/
+telegram_auth.json
+xray_working.json
+xray_rejected.json
+*.db
+*.sqlite*
+
+# Local-only tools, test fixtures, builds and account state
+tests/
+test_*.py
+.pytest_cache/
+.ruff_cache/
+telegram/
+session_key.bin
+*.sec.*
+*.session*
+*.exe
+*.dll
+*.download
+*.zip
+*.7z
+*.dmg
+*.pkg
+*.bundle
+*.p12
+*.token
+*.log*
+*.tmp
+mtproxy_export_*.txt
+mtproxy_seed.json

@@ -3,10 +3,9 @@ import os
 
 datas = [
     ('img/icon.ico', 'img'),
-
 ]
 if os.path.isdir('bin'):
-    datas.append(('bin', 'bin'))
+    datas.extend((os.path.join('bin', f), 'bin') for f in ('xray.exe', 'sing-box.exe', 'libcronet.dll', 'CORE_VERSIONS.txt') if os.path.isfile(os.path.join('bin', f)))
 
 a = Analysis(
     ['mtproxy_gui.py'],
@@ -26,6 +25,19 @@ a = Analysis(
             'mtproxy_tg_ws.raw_websocket',
             'mtproxy_tg_ws.fake_tls',
             'mtproxy_tg_ws.bridge',
+            'h2',
+            'httpx',
+            'mtproxy_tg_ws.cf_h2',
+            'mtproxy_tg_ws.h2_transport',
+            'mtproxy_tg_ws.cf_websocket',
+            'mtproxy_tg_ws.event_loop',
+            'mtproxy_tg_ws.network_debug',
+            'mtproxy_dc_checks',
+            'mtproxy_hosts',
+
+            'python_socks',
+            'python_socks.async_.asyncio',
+            'yaml',
             'PIL',
             'PIL.Image',
             'win32crypt',

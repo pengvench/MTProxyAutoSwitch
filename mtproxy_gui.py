@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import plistlib
 import sys
 import threading
 import time
 import webbrowser
+
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
@@ -26,7 +28,6 @@ from PySide6.QtGui import (
     QDesktopServices,
     QFontMetrics,
     QIcon,
-    QIntValidator,
     QLinearGradient,
     QPainter,
     QPalette,
@@ -39,15 +40,13 @@ from PySide6.QtWidgets import (
 
 from PySide6.QtWidgets import (
     QApplication,
-    QAbstractItemView,
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
-    QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -63,8 +62,6 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
-    QTableWidget,
-    QTableWidgetItem,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -75,12 +72,20 @@ from mtproxy_app_backend import (
     AppRuntime,
     BALANCER_STRATEGIES,
     DEFAULT_FAST_LIST_LIMIT,
-    DEFAULT_LOCAL_SECRET,
-    DEFAULT_TELEGRAM_API_PROXY_URL,
 )
-from mtproxy_collector import DEFAULT_SOURCES
-from mtproxy_net import TELEGRAM_WEB_HOSTS_LINES
-from mtproxy_telegram import DEFAULT_TELEGRAM_SOURCE_URLS, normalize_telegram_phone
+from mtproxy_collector import is_telegram_web_preview_source
+import re
+from PySide6.QtGui import QPainterPath, QRadialGradient, QBrush, QFont
+from PySide6.QtCore import QRect
+from PySide6.QtCore import QPoint
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QSizeGrip
+from mtproxy_account import TelegramAccount
+import mtproxy_hosts
+from mtproxy_windows import apply_liquid_glass
+from mtproxy_tg_ws.config import coerce_domain_list
+from mtproxy_cf import (test_cfproxy_domains, test_cfworker_domains,
+                              default_cfproxy_domains, format_connectivity_report)
 from mtproxy_updater import (
     APP_PUBLIC_VERSION,
     fetch_latest_release,
@@ -93,21 +98,6 @@ from mtproxy_updater import (
 APP_NAME = "MTProxy AutoSwitch"
 APP_ICON_PATH = Path(__file__).resolve().parent / "img" / "icon.ico"
 SINGLE_INSTANCE_MUTEX_NAME = "Global\\MTProxyAutoSwitch.Singleton"
-TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS = 60
-HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
-HOSTS_BLOCK_BEGIN = "# MTProxy AutoSwitch Telegram Web Begin"
-HOSTS_BLOCK_END = "# MTProxy AutoSwitch Telegram Web End"
-GITHUB_HOSTS_BLOCK_BEGIN = "# MTProxy AutoSwitch Github Begin"
-GITHUB_HOSTS_BLOCK_END = "# MTProxy AutoSwitch Github End"
-GITHUB_HOSTS_LINES = [
-    "# Github",
-    "185.199.109.133 objects.githubusercontent.com",
-    "185.199.109.133 raw.githubusercontent.com",
-    "185.199.109.133 release-assets.githubusercontent.com",
-    "185.199.108.133 private-user-images.githubusercontent.com",
-    "185.199.108.133 gist.githubusercontent.com",
-    "185.199.108.133 avatars.githubusercontent.com",
-]
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE = "MTProxyAutoSwitch"
 
@@ -120,7 +110,8 @@ BALANCER_BY_LABEL = {value: key for key, value in BALANCER_LABELS.items()}
 APPEARANCE_LABELS = {
     "auto": "Авто",
     "light": "Светлая",
-    "dark": "Темная",
+    "dark": "Тёмная",
+    "glass": "Liquid Glass",
 }
 APPEARANCE_BY_LABEL = {value: key for key, value in APPEARANCE_LABELS.items()}
 CLOSE_LABELS = {
@@ -129,6 +120,32 @@ CLOSE_LABELS = {
     "exit": "Закрывать приложение",
 }
 CLOSE_BY_LABEL = {value: key for key, value in CLOSE_LABELS.items()}
+
+# --- Оптимизация отклика UI ---
+# Второй слой дросселя (первый — в AppRuntime._emit): даже если какой-то
+# источник событий обходит рантайм, высокочастотный прогресс не должен
+# попадать в очередь событий Qt чаще 5 раз/сек на имя события.
+GUI_PROGRESS_EVENT_MIN_INTERVAL = 0.2
+GUI_CHATTY_PROGRESS_EVENTS = frozenset(
+    {
+        "probe_result",
+        "xray_probe_progress",
+        "xray_stress_progress",
+        "mtproxy_import_probe_result",
+        "mtproxy_stress_probe_result",
+        "local_upstream_selected",
+        "local_media_activity",
+        "local_session_closed",
+    }
+)
+# Логи рантайма батчим: строки копятся в буфере и раз в 250 мс уезжают в
+# UI одной пачкой — вместо одного queued-сигнала на каждую строку.
+LOG_DRAIN_INTERVAL_MS = 250
+LOG_BUFFER_MAX_LINES = 2000
+# Жёсткое завершение процесса откладываем: событийный цикл успевает выйти
+# чисто (окно корректно закрывается, без «падения»), но процесс гарантированно
+# умирает — это нужно установщику/обновлению (exe не должен остаться заблокированным).
+HARD_EXIT_DELAY_SEC = 0.8
 MODE_LABELS = {
     "mtproxy_picker": "Подбор прокси",
     "xray_core": "sing-box",
@@ -141,6 +158,7 @@ RUNTIME_BUSY_TASKS = {
     "restart_mode",
     "start_local",
     "stop_local",
+    "telegram_collect",
     "save_settings",
     "quick_sort_mode",
     "quick_probe",
@@ -158,439 +176,506 @@ BALANCER_HELP = (
     "Это самый безопасный режим для длинных загрузок и выгрузок."
 )
 
-QSS = """
-QWidget {
-    color: #221D31;
+def _theme_is_dark(theme_name: str | None) -> bool:
+    return str(theme_name or "") in {"dark", "glass"}
+
+
+def _theme_is_liquid(theme_name: str | None) -> bool:
+    return str(theme_name or "") == "glass"
+
+
+def _glass_qss(*, dark: bool, liquid: bool = False) -> str:
+    text = "#F4F7FB" if dark else "#17181C"
+    muted = "rgba(255, 255, 255, 140)" if dark else "#5C616C"
+    accent = "#5B8CFF" if dark else "#6158C7"
+    accent_hover = "#7AA2FF" if dark else "#5148B8"
+    accent_press = "#3D6FE0" if dark else "#443AA3"
+    accent_text = "#FFFFFF" if dark else "#FFFFFF"
+    card = "#161920" if dark else "#FFFFFF"
+    card_border = "rgba(255, 255, 255, 20)" if dark else "#D8DCE6"
+    field = "#12151C" if dark else "#F3F5F8"
+    hover = "rgba(255, 255, 255, 16)" if dark else "#E4E8F0"
+    ghost = "#161920" if dark else "#FFFFFF"
+    soft_fill = "#161920" if dark else "#D9DEE8"
+    soft_border = "rgba(255, 255, 255, 20)" if dark else "#C5CCD8"
+    scroll = "rgba(255, 255, 255, 72)" if dark else "rgba(80, 70, 110, 96)"
+    title_hover = "rgba(255, 255, 255, 18)" if dark else "rgba(28, 23, 48, 16)"
+    mode_bg = "#12151C" if dark else "#E4E8F0"
+    mode_border = "rgba(255, 255, 255, 20)" if dark else "#D8DCE6"
+    mode_text = "rgba(255, 255, 255, 160)" if dark else "#5C616C"
+    mode_checked_bg = "#1E2430" if dark else "#FFFFFF"
+    mode_checked_text = "#F4F7FB" if dark else "#17181C"
+    nav_text = "rgba(255, 255, 255, 150)" if dark else "#5C616C"
+    nav_checked_bg = "#1E2430" if dark else "#FFFFFF"
+    nav_checked_text = "#F4F7FB" if dark else "#17181C"
+    nav_accent = "#5B8CFF" if dark else "#6158C7"
+    live = "rgba(255, 255, 255, 184)" if dark else "#5C616C"
+    ghost_bg = "#161920" if dark else "#FFFFFF"
+    ghost_border = "rgba(255, 255, 255, 36)" if dark else "#C5CCD8"
+    hairline = "rgba(255, 255, 255, 20)" if dark else "#D8DCE6"
+    qss = f"""
+QWidget {{
+    color: {text};
     font-family: "Segoe UI";
     font-size: 12px;
-}
-QScrollArea {
+}}
+QMainWindow, QWidget#centralWidget, QWidget#page, QWidget#glassShell {{
+    background: transparent;
+}}
+QScrollArea {{
     border: none;
     background: transparent;
-}
-QScrollArea > QWidget > QWidget {
+}}
+QScrollArea > QWidget > QWidget {{
     background: transparent;
-}
-QScrollBar:vertical {
-    width: 0px;
+}}
+QScrollBar:vertical {{
+    width: 8px;
     background: transparent;
-    border: none;
-}
-QScrollBar:horizontal {
+    margin: 4px 1px 4px 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {scroll};
+    border-radius: 4px;
+    min-height: 28px;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0px;
+}}
+QScrollBar:horizontal {{
+    height: 8px;
+    background: transparent;
+}}
+QScrollBar::handle:horizontal {{
+    background: {scroll};
+    border-radius: 4px;
+    min-width: 28px;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+}}
+QLabel {{
+    background: transparent;
+}}
+QFrame#card, QFrame#rowCard, QFrame#activeCard, QFrame#proxyRow, QFrame#aboutCard, QFrame#profileCard, QFrame#delayCard, QFrame#alertCard, QFrame#statsCard, QFrame#statusCard, QFrame#settingsGroup, QFrame#connectionCard, QFrame#trafficDown, QFrame#trafficUp, QFrame#navBar {{
+    background: {card};
+    border: 1px solid {card_border};
+    border-radius: 12px;
+}}
+QFrame#titleBar {{
     background: transparent;
     border: none;
-}
-QLabel {
+    border-radius: 0px;
+}}
+QFrame#fieldCard {{
+    background: {field};
+    border: 1px solid {card_border};
+    border-radius: 14px;
+}}
+QFrame#activeCard:hover, QFrame#rowCard:hover, QFrame#profileCard:hover, QFrame#delayCard:hover {{
+    background: {hover};
+    border: 1px solid {card_border};
+}}
+QFrame#statsCard {{
     background: transparent;
-}
-QFrame#card, QFrame#rowCard, QFrame#activeCard, QFrame#proxyRow, QFrame#aboutCard, QFrame#profileCard, QFrame#delayCard {
-    background: #FAF8FD;
-    border: 1px solid #D8D1E5;
-    border-radius: 22px;
-}
-QFrame#fieldCard {
-    background: #EEE8F5;
-    border: 1px solid #D5CCE4;
+    border: none;
     border-radius: 18px;
-}
-QFrame#activeCard:hover, QFrame#rowCard:hover, QFrame#profileCard:hover, QFrame#delayCard:hover {
-    background: #F0ECFF;
-    border: 1px solid #6158C7;
-}
-QPushButton {
-    min-height: 34px;
+}}
+QFrame#delayCard {{
+    background: transparent;
+    border: none;
+    border-radius: 12px;
+}}
+QLabel#statusChip {{
+    border-radius: 9px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+QWidget#modeSegment {{
+    background: {mode_bg};
+    border: 1px solid {mode_border};
+    border-radius: 11px;
+}}
+QPushButton#modeChip {{
+    min-height: 32px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: {mode_text};
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0 8px;
+}}
+QPushButton#modeChip:checked {{
+    background: {mode_checked_bg};
+    color: {mode_checked_text};
+    border: 1px solid {mode_border};
+    border-radius: 8px;
+}}
+QPushButton#navBtn {{
+    min-height: 38px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: {nav_text};
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 3px;
+    padding-bottom: 2px;
+}}
+QPushButton#navBtn:checked {{
+    background: {nav_checked_bg};
+    color: {nav_checked_text};
+    border-bottom: 2px solid {nav_accent};
+}}
+QLabel#liveStatus {{
+    color: {live};
+    font-family: "Consolas";
+    font-size: 11px;
+    background: transparent;
+}}
+QFrame#hairline {{
+    background: {hairline};
+    border: none;
+}}
+QPushButton, QToolButton {{
+    min-height: 32px;
     min-width: 0px;
-    border-radius: 17px;
+    border-radius: 8px;
     padding: 0 10px;
-    border: 1px solid #D5CCE4;
-    background: #FAF8FD;
-    color: #221D31;
+    border: 1px solid {card_border};
+    background: {ghost};
+    color: {text};
+    font-size: 12px;
     font-weight: 600;
-}
-QPushButton:hover {
-    background: #E6DFF6;
-    border: 1px solid #BFB3D5;
-}
-QPushButton:pressed {
-    background: #D8CFF0;
-    border: 1px solid #6158C7;
-    padding-top: 1px;
-    padding-left: 15px;
-}
-QPushButton:disabled {
-    color: #B2A9C4;
-    background: #EEE8F5;
-    border: 1px solid #E1D9EC;
-}
-QPushButton#accent {
-    background: #6158C7;
-    color: #FFFFFF;
-    border: 1px solid #6158C7;
-}
-QPushButton#accent:hover {
-    background: #5148B8;
-    border: 1px solid #5148B8;
-}
-QPushButton#accent:pressed {
-    background: #443AA3;
-    border: 1px solid #443AA3;
-}
-QPushButton#soft {
-    background: #E6DFF6;
-    color: #6158C7;
-    border: 1px solid #E6DFF6;
-}
-QPushButton#soft:hover {
-    background: #D9CEF3;
-    color: #5148B8;
-    border: 1px solid #BBAEE0;
-}
-QPushButton#soft:pressed {
-    background: #C9BCEB;
-    color: #443AA3;
-    border: 1px solid #6158C7;
-}
-QToolButton {
-    min-height: 34px;
-    border-radius: 17px;
+}}
+QPushButton:hover, QToolButton:hover {{
+    background: {hover};
+    border: 1px solid {card_border};
+}}
+QPushButton:pressed, QToolButton:pressed {{
+    background: {field};
+}}
+QPushButton:disabled, QToolButton:disabled {{
+    color: {muted};
+    background: {field};
+}}
+QPushButton#accent {{
+    background: {accent};
+    color: {accent_text};
+    border: 1px solid {accent};
+}}
+QPushButton#accent:hover {{
+    background: {accent_hover};
+    border: 1px solid {accent_hover};
+}}
+QPushButton#accent:pressed {{
+    background: {accent_press};
+    border: 1px solid {accent_press};
+}}
+QPushButton#soft, QToolButton#soft {{
+    background: {soft_fill};
+    color: {text};
+    border: 1px solid {soft_border};
+}}
+QPushButton#soft:hover, QToolButton#soft:hover {{
+    background: {hover};
+    color: {text};
+    border: 1px solid {card_border};
+}}
+QPushButton#ghostBtn, QToolButton#ghostBtn, QPushButton#connectBtn {{
+    min-height: 30px;
+    max-height: 30px;
+    border-radius: 8px;
     padding: 0 10px;
-    border: 1px solid #D5CCE4;
-    background: #FAF8FD;
-    color: #221D31;
-    font-weight: 600;
-}
-QToolButton#soft {
-    background: #E6DFF6;
-    color: #6158C7;
-    border: 1px solid #E6DFF6;
-}
-QToolButton#soft:hover {
-    background: #D9CEF3;
-    color: #5148B8;
-    border: 1px solid #BBAEE0;
-}
-QToolButton#soft:pressed {
-    background: #C9BCEB;
-    color: #443AA3;
-    border: 1px solid #6158C7;
-}
-QToolButton:disabled {
-    color: #B2A9C4;
-    background: #EEE8F5;
-    border: 1px solid #E1D9EC;
-}
-QToolButton::menu-indicator {
+    background: {ghost_bg};
+    color: {text};
+    border: 1px solid {ghost_border};
+}}
+QPushButton#ghostBtn:hover, QToolButton#ghostBtn:hover, QPushButton#connectBtn:hover {{
+    background: {hover};
+    color: {text};
+    border: 1px solid {ghost_border};
+}}
+QPushButton#ghostBtn:pressed, QToolButton#ghostBtn:pressed, QPushButton#connectBtn:pressed {{
+    background: {field};
+    border: 1px solid {ghost_border};
+}}
+QToolButton::menu-indicator {{
     width: 12px;
     height: 12px;
     subcontrol-position: right center;
     subcontrol-origin: padding;
     right: 8px;
-}
-QToolButton#soft::menu-indicator {
+}}
+QToolButton#soft::menu-indicator, QToolButton#ghostBtn::menu-indicator {{
     width: 0px;
     height: 0px;
     image: none;
+}}
+QPushButton#danger {{
+    background: #D95B75;
+    color: #FFFFFF;
+    border: none;
+}}
+QPushButton#copyBtn {{
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
+    border: none;
+    border-radius: 6px;
+    padding: 0;
+    background: transparent;
+    color: {muted};
+    font-family: "Segoe MDL2 Assets";
+    font-size: 12px;
+    font-weight: 400;
+}}
+QPushButton#copyBtn:hover {{
+    background: {title_hover};
+    color: {text};
+    border: none;
+}}
+QPushButton#titleBtn, QPushButton#titleClose {{
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 32px;
+    max-height: 32px;
+    border-radius: 6px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    color: {muted};
+    font-family: "Segoe MDL2 Assets";
+    font-size: 10px;
+    font-weight: 400;
+}}
+QPushButton#titleBtn:hover {{
+    background: {title_hover};
+    color: {text};
+    border: none;
+}}
+QPushButton#titleClose:hover {{
+    background: #C42B1C;
+    color: #FFFFFF;
+    border: none;
+}}
+QProgressBar {{
+    height: 6px;
+    border-radius: 3px;
+    border: none;
+    background: {field};
+    text-align: center;
+    color: transparent;
+}}
+QProgressBar::chunk {{
+    border-radius: 3px;
+    background: {accent};
+}}
+QLineEdit, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{
+    background: {field};
+    border: 1px solid {card_border};
+    border-radius: 8px;
+    padding: 2px 8px;
+    color: {text};
+    min-height: 25px;
+}}
+QWidget#inlineRow, QWidget#transparentPanel {{
+    background: transparent;
+}}
+QSpinBox::up-button, QSpinBox::down-button {{
+    width: 0px;
+    border: none;
+}}
+QComboBox {{
+    min-height: 28px;
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 28px;
+}}
+QComboBox QAbstractItemView {{
+    background: {card};
+    color: {text};
+    border: 1px solid {card_border};
+    selection-background-color: {hover};
+}}
+QCheckBox {{
+    background: transparent;
+    spacing: 8px;
+}}
+QCheckBox::indicator {{
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 2px solid {accent};
+    background: {field};
+}}
+QCheckBox::indicator:checked {{
+    background: {accent};
+}}
+QListWidget#cardList {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+QListWidget#cardList::item {{
+    border: none;
+    background: transparent;
+    color: {text};
+    padding: 0;
+    margin: 0;
+}}
+QListWidget#cardList::item:selected, QListWidget#cardList::item:hover {{
+    background: {hover};
+    color: {text};
+}}
+QMenu {{
+    background: {card};
+    color: {text};
+    border: 1px solid {card_border};
+    border-radius: 12px;
+    padding: 6px;
+}}
+QMenu::item:selected {{
+    background: {hover};
+}}
+"""
+    if liquid:
+        qss += """
+QFrame#card, QFrame#rowCard, QFrame#activeCard, QFrame#proxyRow, QFrame#aboutCard, QFrame#profileCard, QFrame#alertCard, QFrame#statsCard, QFrame#statusCard, QFrame#settingsGroup, QFrame#connectionCard, QFrame#trafficDown, QFrame#trafficUp, QFrame#navBar {
+    background: rgba(255, 255, 255, 15);
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+    border-radius: 12px;
+}
+QWidget#modeSegment {
+    background: rgba(255, 255, 255, 15);
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+    border-radius: 11px;
+}
+QPushButton#modeChip:checked {
+    background: rgba(255, 255, 255, 28);
+    color: #F4F7FB;
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+}
+QPushButton#navBtn:checked {
+    background: rgba(255, 255, 255, 28);
+    color: #F4F7FB;
+    border-bottom: 2px solid #5B8CFF;
+}
+QPushButton#ghostBtn, QToolButton#ghostBtn, QPushButton#connectBtn, QPushButton#soft, QToolButton#soft {
+    background: rgba(255, 255, 255, 15);
+    color: #F4F7FB;
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+}
+QPushButton#ghostBtn:hover, QToolButton#ghostBtn:hover, QPushButton#connectBtn:hover, QPushButton#soft:hover, QToolButton#soft:hover {
+    background: rgba(255, 255, 255, 28);
+    color: #F4F7FB;
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+}
+QPushButton, QToolButton {
+    background: rgba(255, 255, 255, 15);
+    color: #F4F7FB;
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+}
+QPushButton#titleBtn, QPushButton#titleClose, QPushButton#copyBtn, QPushButton#connectionButton {
+    background: transparent;
+    border: none;
+}
+QPushButton#accent {
+    background: #5B8CFF;
+    color: #FFFFFF;
+    border: 1px solid #5B8CFF;
 }
 QPushButton#danger {
     background: #D95B75;
     color: #FFFFFF;
-    border: 1px solid #D95B75;
-}
-QPushButton#danger:hover {
-    background: #C94B66;
-    border: 1px solid #C94B66;
-}
-QPushButton#danger:pressed {
-    background: #B83D58;
-    border: 1px solid #B83D58;
-}
-QPushButton#primary {
-    background: #D95B75;
-    color: #FFFFFF;
     border: none;
-    font-size: 28px;
-    font-weight: 700;
-}
-QPushButton#primary[started="false"] {
-    background: #6158C7;
-}
-QProgressBar {
-    height: 8px;
-    border-radius: 4px;
-    border: none;
-    background: #D8D1E5;
-    text-align: center;
-    color: transparent;
-}
-QProgressBar::chunk {
-    border-radius: 4px;
-    background: #6158C7;
 }
 QLineEdit, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit {
-    background: #EEE8F5;
-    border: 1px solid #D5CCE4;
-    border-radius: 16px;
-    padding: 6px 10px;
-    color: #221D31;
-}
-QWidget#inlineRow, QWidget#transparentPanel {
-    background: transparent;
-}
-QSpinBox::up-button, QSpinBox::down-button {
-    width: 0px;
-    border: none;
-}
-QComboBox {
-    min-height: 28px;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 28px;
-}
-QCheckBox {
-    background: transparent;
-    spacing: 8px;
-}
-QCheckBox::indicator {
-    width: 20px;
-    height: 20px;
-    border-radius: 5px;
-    border: 2px solid #6158C7;
-    background: #FAF8FD;
-}
-QCheckBox::indicator:checked {
-    background: #6158C7;
-}
-QCheckBox:disabled {
-    color: #9A91AA;
-}
-QCheckBox::indicator:disabled {
-    background: #E6DFF6;
-    border: 2px solid #D8D1E5;
-}
-QCheckBox::indicator:checked:disabled {
-    background: #CFC5E0;
-    border: 2px solid #CFC5E0;
-}
-QListWidget#cardList {
-    background: transparent;
-    border: none;
-    outline: none;
-}
-QListWidget#cardList::item {
-    border: none;
-    background: transparent;
-    color: #221D31;
-    padding: 0;
-    margin: 0;
-}
-QListWidget#cardList::item:selected {
-    background: #E6DFF6;
-    color: #221D31;
-}
-QListWidget#cardList::item:hover {
-    background: #F0ECFF;
-    color: #221D31;
+    background: rgba(255, 255, 255, 15);
+    border: 1px solid rgba(255, 255, 255, 23);
+    border-top: 1px solid rgba(255, 255, 255, 64);
+    color: #F4F7FB;
 }
 """
+    return qss
 
-QSS_LIGHT = QSS
-QSS_DARK = QSS_LIGHT
-for _light, _dark in {
-    "#F3F0F8": "#16131D",
-    "#221D31": "#F5F0FF",
-    "#FAF8FD": "#201B2A",
-    "#D8D1E5": "#3A324A",
-    "#EEE8F5": "#2A2435",
-    "#D5CCE4": "#443A57",
-    "#F0ECFF": "#2D2740",
-    "#BFB3D5": "#5B4D72",
-    "#D8CFF0": "#39304E",
-    "#E1D9EC": "#3B334A",
-    "#6158C7": "#9A90FF",
-    "#5148B8": "#B0A7FF",
-    "#443AA3": "#8176F0",
-    "#E6DFF6": "#312A41",
-    "#D9CEF3": "#3A3150",
-    "#BBAEE0": "#675B82",
-    "#C9BCEB": "#463A61",
-    "#9A91AA": "#9487A8",
-    "#CFC5E0": "#554B66",
-}.items():
-    QSS_DARK = QSS_DARK.replace(_light, _dark)
+QSS_LIGHT = _glass_qss(dark=False)
+QSS_DARK = _glass_qss(dark=True)
+QSS_GLASS = _glass_qss(dark=True, liquid=True)
+QSS = QSS_LIGHT
 
 THEMES = {
     "light": {
         "qss": QSS_LIGHT,
-        "text": "#221D31",
-        "soft": "#6E667F",
-        "badge_bg": "#E6DFF6",
+        "text": "#17181C",
+        "soft": "#5C616C",
+        "badge_bg": "rgba(97, 88, 199, 28)",
         "badge_fg": "#6158C7",
-        "status_on_bg": "#D7F0DE",
+        "status_on_bg": "rgba(26, 125, 85, 40)",
         "status_on_fg": "#1A7D55",
-        "status_off_bg": "#E8E2F1",
-        "status_off_fg": "#5E5670",
-        "alert_bg": "#FAF8FD",
-        "alert_border": "#D8D1E5",
+        "status_off_bg": "#EEF0F4",
+        "status_off_fg": "#5C616C",
+        "alert_bg": "rgba(255, 255, 255, 236)",
+        "alert_border": "rgba(40, 32, 68, 28)",
         "primary_on": "#D95B75",
         "primary_on_hover": "#C94A67",
         "primary_off": "#6158C7",
         "primary_off_hover": "#5148B8",
-        "proxy_selected_bg": "#EEE9FF",
-        "proxy_active_bg": "#F7F4FB",
-        "proxy_bg": "#FAF8FD",
+        "proxy_selected_bg": "rgba(97, 88, 199, 40)",
+        "proxy_active_bg": "rgba(26, 125, 85, 36)",
+        "proxy_bg": "rgba(255, 255, 255, 232)",
         "proxy_selected_border": "#6158C7",
         "proxy_active_border": "#1A7D55",
-        "proxy_border": "#D8D1E5",
+        "proxy_border": "rgba(40, 32, 68, 28)",
+        "glass_overlay": "rgba(246, 243, 250, 236)",
     },
     "dark": {
         "qss": QSS_DARK,
-        "text": "#F5F0FF",
-        "soft": "#B8ACCB",
-        "badge_bg": "#312A41",
-        "badge_fg": "#B0A7FF",
-        "status_on_bg": "#173826",
+        "text": "#F8FAFC",
+        "soft": "rgba(255, 255, 255, 128)",
+        "badge_bg": "rgba(255, 255, 255, 18)",
+        "badge_fg": "#F8FAFC",
+        "status_on_bg": "rgba(52, 211, 153, 36)",
         "status_on_fg": "#6EE7B7",
-        "status_off_bg": "#2A2435",
-        "status_off_fg": "#B8ACCB",
-        "alert_bg": "#201B2A",
-        "alert_border": "#3A324A",
-        "primary_on": "#D95B75",
-        "primary_on_hover": "#E06B82",
-        "primary_off": "#9A90FF",
-        "primary_off_hover": "#B0A7FF",
-        "proxy_selected_bg": "#2D2740",
-        "proxy_active_bg": "#202C26",
-        "proxy_bg": "#201B2A",
+        "status_off_bg": "rgba(255, 255, 255, 16)",
+        "status_off_fg": "rgba(255, 255, 255, 140)",
+        "alert_bg": "rgba(34, 30, 46, 242)",
+        "alert_border": "rgba(255, 255, 255, 28)",
+        "primary_on": "#F43F5E",
+        "primary_on_hover": "#FB7185",
+        "primary_off": "#6366F1",
+        "primary_off_hover": "#818CF8",
+        "proxy_selected_bg": "rgba(154, 144, 255, 48)",
+        "proxy_active_bg": "rgba(110, 231, 183, 32)",
+        "proxy_bg": "rgba(38, 34, 52, 236)",
         "proxy_selected_border": "#9A90FF",
         "proxy_active_border": "#6EE7B7",
-        "proxy_border": "#3A324A",
+        "proxy_border": "rgba(255, 255, 255, 28)",
+        "glass_overlay": "rgba(18, 16, 26, 236)",
     },
 }
+THEMES["glass"] = dict(THEMES["dark"])
+THEMES["glass"]["qss"] = QSS_GLASS
+THEMES["glass"]["glass_overlay"] = "rgba(12, 16, 26, 184)"
+THEMES["glass"]["proxy_bg"] = "rgba(255, 255, 255, 15)"
+THEMES["glass"]["proxy_border"] = "rgba(255, 255, 255, 23)"
+THEMES["glass"]["alert_bg"] = "rgba(12, 16, 26, 214)"
+THEMES["glass"]["alert_border"] = "rgba(255, 255, 255, 40)"
+THEMES["glass"]["badge_bg"] = "rgba(255, 255, 255, 28)"
 
 
 def _asset_icon() -> QIcon:
     return QIcon(str(APP_ICON_PATH)) if APP_ICON_PATH.exists() else QIcon()
-
-
-def _windows_accent_color() -> QColor | None:
-    """Возвращает акцентный цвет Windows (Monet-подобная система).
-
-    Читает AccentColor из реестра DWM. Формат 0xAABBGGRR.
-    """
-    if sys.platform != "win32" or winreg is None:
-        return None
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\DWM",
-            0,
-            winreg.KEY_READ,
-        ) as key:
-            value, _ = winreg.QueryValueEx(key, "AccentColor")
-        value = int(value or 0)
-        if value == 0:
-            return None
-        red = value & 0xFF
-        green = (value >> 8) & 0xFF
-        blue = (value >> 16) & 0xFF
-        return QColor(red, green, blue)
-    except Exception:
-        return None
-
-
-def _contrast_text_color(background: QColor) -> str:
-    """Возвращает белый или тёмный цвет текста, контрастный к фону (WCAG-подобно)."""
-    luminance = (0.299 * background.red() + 0.587 * background.green() + 0.114 * background.blue()) / 255.0
-    return "#FFFFFF" if luminance < 0.55 else "#221D31"
-
-
-def _hct_tone(color: QColor) -> float:
-    """Приближённый тон (lightness) в HCT-пространстве из sRGB."""
-    r = color.red() / 255.0
-    g = color.green() / 255.0
-    b = color.blue() / 255.0
-    r = r / 12.92 if r <= 0.04045 else ((r + 0.055) / 1.055) ** 2.4
-    g = g / 12.92 if g <= 0.04045 else ((g + 0.055) / 1.055) ** 2.4
-    b = b / 12.92 if b <= 0.04045 else ((b + 0.055) / 1.055) ** 2.4
-    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    return 116.0 * (y ** (1.0 / 3.0)) - 16.0 if y > 0.008856 else 903.3 * y
-
-
-def _tone_to_rgb(hue: float, chroma: float, tone: float) -> QColor:
-    """Приближённая конверсия HCT (hue, chroma, tone) -> sRGB через HSL."""
-    # Тон -> лёгкость (lightness) в HSL: аппроксимация L = tone/100.
-    lightness = max(0.0, min(1.0, tone / 100.0))
-    # Хрома -> насыщенность: аппроксимация S = chroma / 100.
-    saturation = max(0.0, min(1.0, chroma / 100.0))
-    color = QColor()
-    color.setHslF(hue / 360.0, saturation, lightness)
-    return color
-
-
-def _monet_palette(seed: QColor, dark: bool) -> dict[str, str]:
-    """Генерирует Material 3 tonal palette из seed-цвета (приближение HCT).
-
-    Возвращает словарь ролей: primary, onPrimary, primaryContainer,
-    onPrimaryContainer, surface, surfaceContainer, onSurface, surfaceVariant,
-    outline, outlineVariant, secondaryContainer, onSecondaryContainer.
-    """
-    hue = seed.hslHueF() * 360.0
-    if hue < 0:
-        hue = 0.0
-    chroma = max(48.0, min(100.0, seed.hslSaturationF() * 100.0))
-
-    def tone(t: float) -> QColor:
-        return _tone_to_rgb(hue, chroma, t)
-
-    def neutral(t: float) -> QColor:
-        return _tone_to_rgb(hue, 6.0, t)
-
-    def neutral_variant(t: float) -> QColor:
-        return _tone_to_rgb(hue, 12.0, t)
-
-    if dark:
-        primary = tone(80)
-        on_primary = tone(20)
-        primary_container = tone(30)
-        on_primary_container = tone(90)
-        surface = neutral(6)
-        surface_container = neutral(12)
-        on_surface = neutral(90)
-        surface_variant = neutral_variant(30)
-        outline = neutral_variant(60)
-        outline_variant = neutral_variant(30)
-        secondary_container = tone(30)
-        on_secondary_container = tone(90)
-    else:
-        primary = tone(40)
-        on_primary = tone(100)
-        primary_container = tone(90)
-        on_primary_container = tone(10)
-        surface = neutral(98)
-        surface_container = neutral(94)
-        on_surface = neutral(10)
-        surface_variant = neutral_variant(90)
-        outline = neutral_variant(50)
-        outline_variant = neutral_variant(80)
-        secondary_container = tone(90)
-        on_secondary_container = tone(10)
-
-    return {
-        "primary": primary.name(),
-        "onPrimary": on_primary.name(),
-        "primaryContainer": primary_container.name(),
-        "onPrimaryContainer": on_primary_container.name(),
-        "surface": surface.name(),
-        "surfaceContainer": surface_container.name(),
-        "onSurface": on_surface.name(),
-        "surfaceVariant": surface_variant.name(),
-        "outline": outline.name(),
-        "outlineVariant": outline_variant.name(),
-        "secondaryContainer": secondary_container.name(),
-        "onSecondaryContainer": on_secondary_container.name(),
-    }
 
 
 def _system_prefers_dark() -> bool:
@@ -614,6 +699,8 @@ def _system_prefers_dark() -> bool:
 
 
 def _resolve_theme(appearance: str) -> str:
+    if appearance == "glass":
+        return "glass"
     if appearance == "dark":
         return "dark"
     if appearance == "light":
@@ -656,14 +743,6 @@ def _format_rate(value: object) -> str:
     return f"{int(round(number))} KB/s"
 
 
-def _format_rate_pair(upload: object, download: object) -> str:
-    up = _format_rate(upload)
-    down = _format_rate(download)
-    if up == "n/a" and down == "n/a":
-        return "n/a"
-    return f"↑ {up}\n↓ {down}"
-
-
 def _format_download_rate(value: object) -> str:
     rate = _format_rate(value)
     return "n/a" if rate == "n/a" else f"↓ {rate}"
@@ -694,6 +773,7 @@ def _format_mtproxy_refresh_message(
     pool_count: int | None = None,
     basic_working: int | None = None,
     media_filtered: int | None = None,
+    dead_cache_skipped: int | None = None,
 ) -> str:
     pool = pool_count if pool_count is not None else working
     fresh = fresh_working if fresh_working is not None else working
@@ -704,12 +784,14 @@ def _format_mtproxy_refresh_message(
         )
     basic = int(basic_working or 0)
     filtered = int(media_filtered or 0)
+    skipped = int(dead_cache_skipped or 0)
+    skip_tail = f", ещё {skipped} пропущены как мёртвые (дедупликация)" if skipped > 0 else ""
     if filtered > 0 and basic > working:
         return (
             f"Обновление завершено: {working} в пуле из {unique} проверенных "
-            f"({basic} прошли MTProto, {filtered} отсеяны Whitelist)"
+            f"({basic} прошли MTProto, {filtered} отсеяны Whitelist){skip_tail}"
         )
-    return f"Обновление завершено: {working} рабочих из {unique} проверенных"
+    return f"Обновление завершено: {working} рабочих из {unique} проверенных{skip_tail}"
 
 
 def _runtime_task_status(name: str) -> str:
@@ -727,111 +809,6 @@ def _runtime_task_status(name: str) -> str:
         "mtproxy_delete": "Удаление нерабочих прокси...",
         "stress_test": "Стресс-тест прокси...",
     }.get(name, "Выполняется операция...")
-
-
-def _hosts_block(begin_marker: str, end_marker: str, lines: list[str]) -> str:
-    return "\n".join([begin_marker, *lines, end_marker])
-
-
-def _telegram_web_hosts_block() -> str:
-    return _hosts_block(HOSTS_BLOCK_BEGIN, HOSTS_BLOCK_END, list(TELEGRAM_WEB_HOSTS_LINES))
-
-
-def _github_hosts_block() -> str:
-    return _hosts_block(GITHUB_HOSTS_BLOCK_BEGIN, GITHUB_HOSTS_BLOCK_END, list(GITHUB_HOSTS_LINES))
-
-
-def _strip_managed_hosts_block(text: str, begin_marker: str, end_marker: str) -> str:
-    start = text.find(begin_marker)
-    if start < 0:
-        return text
-    end = text.find(end_marker, start)
-    if end < 0:
-        return text[:start].rstrip() + "\n"
-    end += len(end_marker)
-    stripped = (text[:start] + text[end:]).strip()
-    return stripped + ("\n" if stripped else "")
-
-
-def _strip_hosts_block(text: str) -> str:
-    return _strip_managed_hosts_block(text, HOSTS_BLOCK_BEGIN, HOSTS_BLOCK_END)
-
-
-def _strip_github_hosts_block(text: str) -> str:
-    return _strip_managed_hosts_block(text, GITHUB_HOSTS_BLOCK_BEGIN, GITHUB_HOSTS_BLOCK_END)
-
-
-def _hosts_line_key(line: str) -> str:
-    return " ".join(str(line or "").split()).lower()
-
-
-def _hosts_line_names(line: str) -> set[str]:
-    content = str(line or "").split("#", 1)[0].strip()
-    fields = content.split()
-    if len(fields) < 2:
-        return set()
-    return {name.rstrip(".").lower() for name in fields[1:] if name.strip()}
-
-
-def _hosts_names(text: str) -> set[str]:
-    names: set[str] = set()
-    for line in str(text or "").splitlines():
-        names.update(_hosts_line_names(line))
-    return names
-
-
-def _hosts_lines_installed(text: str, lines: list[str]) -> bool:
-    required = set().union(*(_hosts_line_names(line) for line in lines)) if lines else set()
-    return bool(required) and required.issubset(_hosts_names(text))
-
-
-def _missing_hosts_lines(text: str, lines: list[str]) -> list[str]:
-    present = _hosts_names(text)
-    missing: list[str] = []
-    for line in lines:
-        if str(line or "").strip().startswith("#"):
-            continue
-        names = _hosts_line_names(line)
-        if names and not names.intersection(present):
-            missing.append(line)
-            present.update(names)
-    return missing
-
-
-def _updated_managed_hosts_text(text: str, begin_marker: str, end_marker: str, lines: list[str]) -> str:
-    base = _strip_managed_hosts_block(text, begin_marker, end_marker)
-    missing = _missing_hosts_lines(base, lines)
-    if not missing:
-        return base
-    comments = [line for line in lines if str(line or "").strip().startswith("#")]
-    block = _hosts_block(begin_marker, end_marker, [*comments, *missing])
-    prefix = base.rstrip()
-    return f"{prefix}\n\n{block}\n" if prefix else f"{block}\n"
-
-
-
-def _remove_domains_from_hosts(text: str, domains: set[str]) -> str:
-    result = []
-    for line in str(text or "").splitlines():
-        names = _hosts_line_names(line)
-        if names and names.intersection(domains):
-            continue
-        result.append(line)
-    return "\n".join(result).strip() + ("\n" if result else "")
-
-
-def _rewrite_managed_hosts(text: str, begin_marker: str, end_marker: str, lines: list[str]) -> str:
-    base = _strip_managed_hosts_block(text, begin_marker, end_marker)
-    domains = set()
-    for line in lines:
-        domains.update(_hosts_line_names(line))
-    base = _remove_domains_from_hosts(base, domains)
-    block = _hosts_block(begin_marker, end_marker, lines)
-    prefix = base.rstrip()
-    return f"{prefix}\n\n{block}\n" if prefix else f"{block}\n"
-
-def _managed_hosts_installed(text: str, begin_marker: str, end_marker: str, lines: list[str]) -> bool:
-    return _hosts_lines_installed(text, lines)
 
 
 def _autostart_command() -> str:
@@ -902,7 +879,7 @@ def is_autostart_enabled() -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_READ) as key:
             value, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE)
-        return str(value).strip() == _autostart_command()
+        return str(value).strip() in (_autostart_command(), _autostart_command() + " --autostart")
     except OSError:
         return False
 
@@ -1059,65 +1036,25 @@ class FitButton(QPushButton):
         self.setFont(font)
 
 
-class WorldMapBackground(QWidget):
-    """Фон главного экрана: карта мира с низкой прозрачностью (как в Hiddify)."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._map: QPixmap | None = None
-        self._dark = False
-        self._load_map()
-
-    def _load_map(self) -> None:
-        path = Path(__file__).resolve().parent / "img" / "world_map.png"
-        if path.exists():
-            self._map = QPixmap(str(path))
-
-    def set_dark(self, dark: bool) -> None:
-        if dark != self._dark:
-            self._dark = dark
-            self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
-        if self._map is None or self._map.isNull():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        rect = self.rect()
-        scaled = self._map.scaled(
-            rect.size(),
-            Qt.KeepAspectRatioByExpanding,
-            Qt.SmoothTransformation,
-        )
-        x = (rect.width() - scaled.width()) // 2
-        y = (rect.height() - scaled.height()) // 2
-        painter.setOpacity(0.09)
-        if self._dark:
-            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            painter.drawPixmap(x, y, scaled)
-            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-            painter.fillRect(rect, QColor(255, 255, 255, 255))
-        else:
-            painter.drawPixmap(x, y, scaled)
-        painter.end()
-
-
 class ConnectionButton(QPushButton):
-    """Большая круглая кнопка подключения с символом пуск/пауза внутри."""
+    """Стеклянная сферическая линза пуск/стоп."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("connectionButton")
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedSize(148, 148)
+        self.setFixedSize(144, 144)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setFlat(True)
         self._running = False
         self._shadow = QGraphicsDropShadowEffect(self)
-        self._shadow.setBlurRadius(16)
+        self._shadow.setBlurRadius(40)
         self._shadow.setOffset(0, 0)
-        self._shadow.setColor(QColor(0, 0, 0, 128))
+        self._shadow.setColor(QColor(244, 63, 94, 90))
         self.setGraphicsEffect(self._shadow)
+
+    def set_glow_radius(self, radius: int) -> None:
+        self._shadow.setBlurRadius(max(12, int(radius)))
 
     def set_state(self, running: bool) -> None:
         running = bool(running)
@@ -1129,18 +1066,221 @@ class ConnectionButton(QPushButton):
         self._shadow.setColor(color)
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
-        color = self.palette().color(QPalette.ButtonText)
-        painter.setPen(color)
-        font = painter.font()
-        font.setPixelSize(int(self.height() * 0.16))
-        font.setBold(True)
-        painter.setFont(font)
-        text = "Стоп" if self._running else "Пуск"
-        painter.drawText(self.rect(), Qt.AlignCenter, text)
+        rect = self.rect().adjusted(4, 4, -4, -4)
+        path = QPainterPath()
+        path.addEllipse(rect)
+
+        if self._running:
+            core = QRadialGradient(rect.center().x(), rect.center().y() + 8, rect.width() * 0.62)
+            core.setColorAt(0.0, QColor(251, 113, 133, 230))
+            core.setColorAt(0.55, QColor(244, 63, 94, 220))
+            core.setColorAt(1.0, QColor(159, 18, 57, 230))
+        else:
+            core = QRadialGradient(rect.center().x(), rect.center().y() + 8, rect.width() * 0.62)
+            core.setColorAt(0.0, QColor(129, 140, 248, 220))
+            core.setColorAt(0.55, QColor(99, 102, 241, 210))
+            core.setColorAt(1.0, QColor(49, 46, 129, 230))
+        painter.fillPath(path, core)
+
+        gloss = QRadialGradient(rect.center().x(), rect.top() + 18, rect.width() * 0.48)
+        gloss.setColorAt(0.0, QColor(255, 255, 255, 92))
+        gloss.setColorAt(0.45, QColor(255, 255, 255, 24))
+        gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillPath(path, gloss)
+
+        rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        rim.setColorAt(0.0, QColor(255, 255, 255, 90))
+        rim.setColorAt(1.0, QColor(255, 255, 255, 18))
+        painter.setPen(QPen(QBrush(rim), 1.4))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(rect)
+
+        painter.setPen(QColor(248, 250, 252))
+        icon_font = QFont("Segoe MDL2 Assets")
+        icon_font.setPixelSize(30)
+        painter.setFont(icon_font)
+        icon_h = 38
+        text_h = 30
+        gap = 4
+        block_h = icon_h + gap + text_h
+        block_top = rect.top() + max(0, (rect.height() - block_h) // 2)
+        icon_rect = QRect(rect.left(), block_top, rect.width(), icon_h)
+        painter.drawText(icon_rect, Qt.AlignHCenter | Qt.AlignVCenter, "\uE7E8")
+
+        text_font = QFont("Segoe UI")
+        text_font.setPixelSize(21)
+        text_font.setBold(True)
+        painter.setFont(text_font)
+        text_rect = QRect(rect.left(), block_top + icon_h + gap, rect.width(), text_h)
+        painter.drawText(text_rect, Qt.AlignHCenter | Qt.AlignVCenter, "Стоп" if self._running else "Пуск")
+        painter.end()
+
+
+class GlassShell(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("glassShell")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._dark = False
+        self._liquid = False
+        self._native_glass = False
+        self._canvas = QPixmap()
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self._canvas = QPixmap()
+        self.update()
+
+    def set_liquid(self, enabled: bool) -> None:
+        self._liquid = bool(enabled)
+        self._canvas = QPixmap()
+        self.update()
+
+    def set_native_glass(self, enabled: bool) -> None:
+        self._native_glass = bool(enabled)
+        self._canvas = QPixmap()
+        self.update()
+
+    def canvas_pixmap(self) -> QPixmap:
+        if self._canvas.isNull() or self._canvas.size() != self.size():
+            self._rebuild_canvas()
+        return self._canvas
+
+    def _orb(self, painter: QPainter, cx: float, cy: float, radius: float, color: QColor) -> None:
+        gradient = QRadialGradient(cx, cy, radius)
+        inner = QColor(color)
+        mid = QColor(color)
+        outer = QColor(color)
+        inner.setAlpha(color.alpha())
+        mid.setAlpha(max(0, int(color.alpha() * 0.45)))
+        outer.setAlpha(0)
+        gradient.setColorAt(0.0, inner)
+        gradient.setColorAt(0.45, mid)
+        gradient.setColorAt(1.0, outer)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(gradient)
+        painter.drawEllipse(int(cx - radius), int(cy - radius), int(radius * 2), int(radius * 2))
+
+    def _rebuild_canvas(self) -> None:
+        pix = QPixmap(max(1, self.width()), max(1, self.height()))
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = pix.rect().adjusted(1, 1, -1, -1)
+        radius = 12 if self._native_glass else 16
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(path)
+        if self._liquid:
+            painter.fillPath(path, QColor(12, 16, 26, 184 if self._native_glass else 255))
+        elif self._dark:
+            painter.fillPath(path, QColor(13, 15, 18, 255))
+        else:
+            painter.fillPath(path, QColor(236, 239, 244, 246))
+            self._orb(painter, rect.width() * 0.2, rect.height() * 0.18, 140, QColor(99, 102, 241, 36))
+            self._orb(painter, rect.width() * 0.82, rect.height() * 0.4, 130, QColor(45, 212, 191, 28))
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(255, 255, 255, 64 if self._liquid else (28 if self._dark else 180)), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+        painter.end()
+        self._canvas = pix
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.drawPixmap(0, 0, self.canvas_pixmap())
+        painter.end()
+        super().paintEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        self._canvas = QPixmap()
+        super().resizeEvent(event)
+
+
+class TitleBar(QFrame):
+    def __init__(self, window: QMainWindow) -> None:
+        super().__init__(window)
+        self.setObjectName("titleBar")
+        self._window = window
+        self._drag_pos: QPoint | None = None
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 2, 0)
+        layout.setSpacing(6)
+        icon = QLabel()
+        icon.setPixmap(_asset_icon().pixmap(16, 16))
+        icon.setFixedSize(16, 16)
+        layout.addWidget(icon)
+        title = QLabel("MTProxy")
+        title.setStyleSheet("font-weight:700;font-size:13px;")
+        layout.addWidget(title)
+        window.version_badge = QLabel(f"v{APP_PUBLIC_VERSION}")
+        window.version_badge.setObjectName("versionBadge")
+        layout.addWidget(window.version_badge)
+        layout.addStretch(1)
+        window.profile_subtitle = QLabel()
+        layout.addWidget(window.profile_subtitle)
+        self.min_button = QPushButton("\uE921")
+        self.min_button.setObjectName("titleBtn")
+        self.min_button.clicked.connect(window.hide_to_tray)
+        self.close_button = QPushButton("\uE8BB")
+        self.close_button.setObjectName("titleClose")
+        self.close_button.clicked.connect(window.close)
+        layout.addWidget(self.min_button)
+        layout.addWidget(self.close_button)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self._window.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self._window.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+
+class ToggleSwitch(QCheckBox):
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(28)
+
+    def hitButton(self, pos) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        track = QRect(self.width() - 40, (self.height() - 20) // 2, 36, 20)
+        on = self.isChecked()
+        painter.setPen(Qt.NoPen)
+        dark = True
+        window = self.window()
+        if window is not None and hasattr(window, "_theme_name"):
+            dark = _theme_is_dark(getattr(window, "_theme_name", "dark"))
+        painter.setBrush(QColor(91, 140, 255) if on else (QColor(42, 48, 60) if dark else QColor(196, 202, 214)))
+        painter.drawRoundedRect(track, 10, 10)
+        knob_x = track.right() - 18 if on else track.left() + 2
+        painter.setBrush(QColor(244, 247, 251))
+        painter.drawEllipse(knob_x, track.top() + 2, 16, 16)
+        text_color = QColor(244, 247, 251) if dark else QColor(23, 24, 28)
+        if not self.isEnabled():
+            text_color = QColor(148, 163, 184)
+        painter.setPen(text_color)
+        text_rect = self.rect().adjusted(0, 0, -46, 0)
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.text())
         painter.end()
 
 
@@ -1149,8 +1289,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(_asset_icon())
-        self.resize(360, 560)
-        self.setFixedSize(360, 560)
+        self.setMinimumSize(360, 560)
+        if sys.platform == "win32":
+            self.setWindowFlag(Qt.FramelessWindowHint, True)
+            self.setAttribute(Qt.WA_TranslucentBackground,True)
+        self.resize(400, 680)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, False)
 
         self.log_lines: list[str] = []
@@ -1162,6 +1305,13 @@ class MainWindow(QMainWindow):
         self.update_release: Any | None = None
         self.alert_overlay: QWidget | None = None
         self._quitting = False
+        # Режим обновления приложения:
+        # - _update_prep_running — сейчас скачивается/готовится обновление;
+        # - _update_launch_pending — приложение закрывается ДЛЯ установки
+        #   обновления (это закрытие не от пользователя: без предупреждений,
+        #   без сворачивания в трей, быстрый чистый выход).
+        self._update_prep_running = False
+        self._update_launch_pending = False
         self._runtime_shutdown_done = False
         self.tray_menu: QMenu | None = None
         self._tray_menu_state: tuple[object, ...] | None = None
@@ -1174,15 +1324,14 @@ class MainWindow(QMainWindow):
         self._last_progress_ui_at = 0.0
         self._last_log_flush_at = 0.0
         self._log_flush_pending = False
+        # Дроссель событий и батчинг логов (см. GUI_CHATTY_PROGRESS_EVENTS):
+        # определяются ДО создания AppRuntime — колбэки могут прийти сразу.
+        self._event_rate: dict[str, float] = {}
+        self._event_rate_lock = threading.Lock()
+        self._log_buffer: list[str] = []
+        self._log_buffer_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
         self._last_tgws_speed_sample: tuple[float, int, int] | None = None
-        self._telegram_auth_known = False
-        self._telegram_authorized = False
-        self._telegram_auth_stage = "start"
-        self._telegram_auth_busy: str | None = None
-        self._telegram_code_requested_at = 0.0
-        self._telegram_code_delivery_type = ""
-        self._telegram_code_resend_timeout = TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS
-
         QApplication.instance().installEventFilter(self)
         self.bridge = UiBridge()
         self.bridge.log.connect(self._append_log)
@@ -1192,6 +1341,9 @@ class MainWindow(QMainWindow):
         self.runtime = AppRuntime(log_sink=self._runtime_log, event_sink=self._runtime_event)
         QApplication.instance().aboutToQuit.connect(self._shutdown_runtime)
 
+        self.account = TelegramAccount(self.runtime.state_root)
+        self._telegram_authorized = False
+        self._tg_busy = False
         self.runtime.config.autostart_enabled = is_autostart_enabled()
         self._theme_name = _resolve_theme(self.runtime.config.appearance)
         QApplication.instance().setStyleSheet(THEMES[self._theme_name]["qss"])
@@ -1201,35 +1353,66 @@ class MainWindow(QMainWindow):
         self._refresh_settings_from_config()
         self._refresh_snapshot()
 
-
-
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(1000)
         self.snapshot_timer.timeout.connect(self._refresh_snapshot)
         self.snapshot_timer.start()
+
+        # Слив буфера логов пачкой: логи рантайма больше не эмитят
+        # queued-сигнал на каждую строку (защита от флуда очереди событий).
+        self.log_drain_timer = QTimer(self)
+        self.log_drain_timer.setInterval(LOG_DRAIN_INTERVAL_MS)
+        self.log_drain_timer.timeout.connect(self._drain_log_buffer)
+        self.log_drain_timer.start()
 
         self.tray_watchdog_timer = QTimer(self)
         self.tray_watchdog_timer.setInterval(5000)
         self.tray_watchdog_timer.timeout.connect(self._ensure_tray_alive)
         self.tray_watchdog_timer.start()
 
-        self.telegram_code_timer = QTimer(self)
-        self.telegram_code_timer.setInterval(1000)
-        self.telegram_code_timer.timeout.connect(self._update_telegram_auth_ui)
-
-        QTimer.singleShot(350, self.refresh_auth_status)
         QTimer.singleShot(900, self._auto_refresh_initial)
         QTimer.singleShot(60_000, self._check_daily_full_refresh_due)
         if self.runtime.config.auto_update_enabled:
             QTimer.singleShot(1500, self.check_updates_silent)
-        if self.runtime.config.start_minimized_to_tray:
+        if self.runtime.config.start_minimized_to_tray or "--autostart" in sys.argv:
             QTimer.singleShot(600, self.hide_to_tray)
 
     def _runtime_log(self, message: str) -> None:
-        self.bridge.log.emit(str(message))
+        """Лог из фонового потока: копим в буфер, UI получает пачку по таймеру.
+
+        Раньше каждая строка эмитила queued-сигнал — при проверке сотен
+        прокси очередь событий Qt захлёбывалась и интерфейс зависал.
+        """
+        if self._quitting or self._runtime_shutdown_done:
+            return
+        with self._log_buffer_lock:
+            self._log_buffer.append(str(message))
+            if len(self._log_buffer) > LOG_BUFFER_MAX_LINES:
+                del self._log_buffer[: len(self._log_buffer) - LOG_BUFFER_MAX_LINES]
+
+    def _drain_log_buffer(self) -> None:
+        if self._quitting:
+            return
+        with self._log_buffer_lock:
+            if not self._log_buffer:
+                return
+            chunk = self._log_buffer
+            self._log_buffer = []
+        for line in chunk:
+            self._append_log(line)
 
     def _runtime_event(self, event_name: str, payload: dict[str, object]) -> None:
-        self.bridge.event.emit(str(event_name), dict(payload or {}))
+        if self._quitting or self._runtime_shutdown_done:
+            return
+        name = str(event_name)
+        if name in GUI_CHATTY_PROGRESS_EVENTS:
+            now = time.monotonic()
+            with self._event_rate_lock:
+                last = self._event_rate.get(name, 0.0)
+                if now - last < GUI_PROGRESS_EVENT_MIN_INTERVAL:
+                    return
+                self._event_rate[name] = now
+        self.bridge.event.emit(name, dict(payload or {}))
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         if event.type() == QEvent.KeyPress and isinstance(watched, QLineEdit):
@@ -1284,34 +1467,25 @@ class MainWindow(QMainWindow):
         return False
 
     def _paste_into_line_edit(self, field: QLineEdit) -> None:
-        if field is getattr(self, "telegram_api_id", None):
-            text = self._digits_only(QApplication.clipboard().text())
-            if text:
-                field.insert(text)
-            return
-        if field is getattr(self, "telegram_api_hash", None):
-            text = QApplication.clipboard().text().strip()
-            if text:
-                field.insert(text)
-            return
         field.paste()
 
-    @staticmethod
-    def _digits_only(value: object) -> str:
-        return "".join(ch for ch in str(value or "") if ch.isdigit())
-
     def _build_ui(self) -> None:
-        central = QWidget()
-        central.setObjectName("centralWidget")
+        central = self.glass_shell = GlassShell()
         central.setAttribute(Qt.WA_StyledBackground, True)
-        root = QHBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.addStretch(1)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 3, 10, 7)
+        root.setSpacing(4)
+        self.title_bar = TitleBar(self)
+        self.title_bar.setFixedHeight(36)
+        if sys.platform != "win32":
+            self.title_bar.min_button.hide()
+            self.title_bar.close_button.hide()
+        root.addWidget(self.title_bar)
         self.stack = QStackedWidget()
-        self.stack.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
-        self.stack.setFixedWidth(374)
-        root.addWidget(self.stack)
-        root.addStretch(1)
+        root.addWidget(self.stack,1)
+        root.addWidget(self._build_nav_bar())
+        self.grip = QSizeGrip(central)
+        self.grip.setFixedSize(12,12)
         self.setCentralWidget(central)
 
         self.main_page, self.main_layout = self._plain_page()
@@ -1324,11 +1498,18 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.settings_page)
         self.stack.addWidget(self.proxies_page)
         self._build_main_page(self.main_layout)
+        self.stack.currentChanged.connect(self._sync_screen)
+        self._sync_screen()
+        self.apply_appearance()
+        QTimer.singleShot(1200, self._first_run)
+        if sys.platform == "win32":
+            QTimer.singleShot(4200, self._check_services)
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         width = min(520, max(340, self.width() - 20))
-        self.stack.setFixedWidth(width)
+        self.grip.move(self.width()-13, self.height()-13)
+        self.grip.raise_()
         self._refresh_wraps(width)
         self._refresh_main_density()
         if self.alert_overlay is not None:
@@ -1343,94 +1524,20 @@ class MainWindow(QMainWindow):
     def _refresh_main_density(self) -> None:
         if not hasattr(self, "primary_button"):
             return
-        height = max(520, int(self.height() or 680))
-        if height < 620:
-            spacing = 3
-            active_height = 96
-            stat_height = 68
-            show_thread = False
-            show_active_hint = False
-            show_footer = False
-            show_hero_hint = False
-        elif height < 760:
-            spacing = 5
-            active_height = 98
-            stat_height = 72
-            show_thread = False
-            show_active_hint = True
-            show_footer = False
-            show_hero_hint = False
-        else:
-            spacing = 6
-            active_height = 112
-            stat_height = 82
-            show_thread = True
-            show_active_hint = True
-            show_footer = False
-            show_hero_hint = True
-        self.main_layout.setSpacing(spacing)
-        margin = 8 if height < 620 else 10 if height < 760 else 12
-        self.main_layout.setContentsMargins(margin, margin, margin, margin)
-        if hasattr(self, "thread_text"):
-            self.thread_text.setVisible(show_thread)
-        if hasattr(self, "active_hint"):
-            self.active_hint.setVisible(show_active_hint)
-        if hasattr(self, "primary_hint"):
-            self.primary_hint.setVisible(show_hero_hint)
-        if hasattr(self, "footer_info"):
-            self.footer_info.setVisible(show_footer)
-        if hasattr(self, "choose_proxy_button"):
-            self.choose_proxy_button.setVisible(height >= 760)
-        primary_size = 162 if height < 620 else 189 if height < 760 else 222
-        self._primary_size = primary_size
-        self.primary_button.setFixedSize(primary_size, primary_size)
-        self.primary_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        for card in getattr(self, "_stat_cards", []):
-            card.setFixedHeight(stat_height)
-            card.updateGeometry()
-        if hasattr(self, "active_card"):
-            self.active_card.setFixedHeight(active_height)
-            self.active_card.updateGeometry()
-        self._apply_primary_style()
-        self.main_layout.invalidate()
-        self.main_layout.activate()
+        size = max(144, min(210, self.height() - 420, self.width() - 88))
+        self.primary_button.setStyleSheet(
+            f"QPushButton#connectionButton {{ min-width:{size}px;max-width:{size}px;"
+            f"min-height:{size}px;max-height:{size}px;padding:0;border:none;background:transparent;}}"
+        )
+        self.primary_button.setFixedSize(size, size)
+        self.main_layout.setSpacing(6 if self.height() < 600 else 10)
 
     def _apply_primary_style(self) -> None:
-        if not hasattr(self, "primary_button"):
-            return
         running = bool(getattr(self, "_local_running", False))
-        theme = THEMES[getattr(self, "_theme_name", "light")]
-        color = theme["primary_on"] if running else theme["primary_off"]
-        hover = theme["primary_on_hover"] if running else theme["primary_off_hover"]
-        text_color = "#FFFFFF" if running else (getattr(self, "_accent_text_on", None) or "#FFFFFF")
-        self.primary_button.setStyleSheet(
-            f"QPushButton#connectionButton {{"
-            f"border-radius:{self.primary_button.height() // 2}px;background:{color};color:{text_color};border:none;"
-            f"}} QPushButton#connectionButton:hover {{ background:{hover}; }}"
-        )
-        primary_size = int(getattr(self, "_primary_size", 84) or 84)
-        self.primary_button.setFixedSize(primary_size, primary_size)
-        glow = QColor(theme["primary_on"] if running else theme["primary_off"])
-        glow.setAlpha(128)
-        self.primary_button.set_glow(glow)
-
-    def _apply_delay_card_style(self) -> None:
-        """Делает карточку «Пинг» закруглённой с акцентной заливкой и hover-эффектом."""
-        if not hasattr(self, "delay_card"):
-            return
-        theme = THEMES[getattr(self, "_theme_name", "light")]
-        accent = getattr(self, "_accent_hex", None) or theme["primary_off"]
-        hover = theme["primary_off_hover"]
-        text_on = getattr(self, "_accent_text_on", None) or "#FFFFFF"
-        self.delay_card.setStyleSheet(
-            f"QFrame#delayCard {{"
-            f"background:{accent};border:none;border-radius:22px;"
-            f"}} QFrame#delayCard:hover {{ background:{hover}; }}"
-        )
-        for label in (self.delay_title, self.ping_value):
-            if label is not None:
-                label.setStyleSheet(f"color:{text_on};font-size:{label.property('mtSize') or 14}px;font-weight:700;")
-
+        self.primary_button.set_glow(QColor(244, 63, 94, 76) if running else QColor(99, 102, 241, 88))
+        self.profile_subtitle.setStyleSheet(
+            "font-weight:700;font-size:13px;color:" + (THEMES[self._theme_name]["status_on_fg"]
+            if running else THEMES[self._theme_name]["soft"]))
 
     def _page(self) -> tuple[QWidget, QVBoxLayout]:
         scroll = QScrollArea()
@@ -1481,111 +1588,27 @@ class MainWindow(QMainWindow):
                 f"background:{theme['badge_bg']};color:{theme['badge_fg']};"
                 "border-radius:12px;padding:4px 10px;font-weight:700;"
             )
-        if hasattr(self, "delay_card"):
-            self._apply_delay_card_style()
-        if hasattr(self, "profile_title"):
-            self._refresh_snapshot()
-        else:
-            self._apply_primary_style()
-
-    def _apply_accent_theme(self) -> None:
-        """Monet-система: генерирует Material 3 tonal palette из акцентного цвета Windows.
-
-        Строит локальный QSS на основе базовой темы, не мутируя глобальный THEMES,
-        чтобы переключение светлой/тёмной темы не ломалось.
-        """
-        accent = _windows_accent_color()
-        theme_name = getattr(self, "_theme_name", "light")
-        base_theme = THEMES[theme_name]
-        if accent is None:
-            self._monet_qss = None
-            self._monet = None
-            self._accent_hex = None
-            self._accent_text_on = None
-            return
-
-        dark = theme_name == "dark"
-        palette = _monet_palette(accent, dark)
-        self._monet = palette
-        self._accent_hex = palette["primary"]
-        self._accent_text_on = palette["onPrimary"]
-
-        # --- Базовый QSS темы ---
-        qss = base_theme["qss"]
-
-        # --- Замена фирменных фиолетовых на акцентные (primary) ---
-        if dark:
-            qss = qss.replace("#9A90FF", palette["primary"])
-            qss = qss.replace("#B0A7FF", palette["primaryContainer"])
-            qss = qss.replace("#8176F0", palette["primaryContainer"])
-        else:
-            qss = qss.replace("#6158C7", palette["primary"])
-            qss = qss.replace("#5148B8", palette["primaryContainer"])
-            qss = qss.replace("#443AA3", palette["primaryContainer"])
-
-        # --- Фон приложения и карточки ---
-        qss += (
-            f"\nQMainWindow, QWidget#centralWidget {{ background: {palette['surface']}; }}"
-            f"\nQWidget#page {{ background: {palette['surface']}; }}"
-            f"\nQFrame#card, QFrame#rowCard, QFrame#activeCard, QFrame#proxyRow, "
-            f"QFrame#aboutCard, QFrame#profileCard {{"
-            f" background: {palette['surfaceContainer']}; border: 1px solid {palette['outlineVariant']}; }}"
-            f"\nQFrame#fieldCard {{ background: {palette['surfaceVariant']}; "
-            f"border: 1px solid {palette['outlineVariant']}; }}"
-            f"\nQFrame#activeCard:hover, QFrame#rowCard:hover, QFrame#profileCard:hover {{"
-            f" background: {palette['primaryContainer']}; border: 1px solid {palette['primary']}; }}"
-            f"\nQPushButton {{ background: {palette['surfaceContainer']}; "
-            f"border: 1px solid {palette['outlineVariant']}; color: {palette['onSurface']}; }}"
-            f"\nQPushButton:hover {{ background: {palette['surfaceVariant']}; }}"
-            f"\nQPushButton#accent {{ background: {palette['primary']}; color: {palette['onPrimary']}; "
-            f"border: 1px solid {palette['primary']}; }}"
-            f"\nQPushButton#accent:hover {{ background: {palette['primaryContainer']}; "
-            f"color: {palette['onPrimaryContainer']}; border: 1px solid {palette['primaryContainer']}; }}"
-            f"\nQPushButton#soft {{ background: {palette['secondaryContainer']}; "
-            f"color: {palette['onSecondaryContainer']}; border: 1px solid {palette['secondaryContainer']}; }}"
-            f"\nQPushButton#soft:hover {{ background: {palette['primaryContainer']}; "
-            f"color: {palette['onPrimaryContainer']}; }}"
-            f"\nQToolButton {{ background: {palette['surfaceContainer']}; "
-            f"border: 1px solid {palette['outlineVariant']}; color: {palette['onSurface']}; }}"
-            f"\nQToolButton#soft {{ background: {palette['secondaryContainer']}; "
-            f"color: {palette['onSecondaryContainer']}; border: 1px solid {palette['secondaryContainer']}; }}"
-            f"\nQToolButton#soft:hover {{ background: {palette['primaryContainer']}; "
-            f"color: {palette['onPrimaryContainer']}; }}"
-            f"\nQProgressBar {{ background: {palette['surfaceVariant']}; }}"
-            f"\nQProgressBar::chunk {{ background: {palette['primary']}; }}"
-            f"\nQLineEdit, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit {{"
-            f" background: {palette['surfaceVariant']}; border: 1px solid {palette['outlineVariant']}; "
-            f"color: {palette['onSurface']}; }}"
-            f"\nQCheckBox::indicator {{ border: 2px solid {palette['primary']}; "
-            f"background: {palette['surfaceContainer']}; }}"
-            f"\nQCheckBox::indicator:checked {{ background: {palette['primary']}; }}"
-            f"\nQListWidget#cardList::item:selected {{ background: {palette['secondaryContainer']}; }}"
-            f"\nQListWidget#cardList::item:hover {{ background: {palette['primaryContainer']}; }}"
-        )
-
-        # --- Текстовые роли темы ---
-        base_theme["text"] = palette["onSurface"]
-        base_theme["soft"] = palette["outline"]
-        base_theme["badge_bg"] = palette["secondaryContainer"]
-        base_theme["badge_fg"] = palette["onSecondaryContainer"]
-        base_theme["alert_bg"] = palette["surfaceContainer"]
-        base_theme["alert_border"] = palette["outlineVariant"]
-        base_theme["primary_off"] = palette["primary"]
-        base_theme["primary_off_hover"] = palette["primaryContainer"]
-        base_theme["proxy_selected_bg"] = palette["primaryContainer"]
-        base_theme["proxy_selected_border"] = palette["primary"]
-        base_theme["proxy_bg"] = palette["surfaceContainer"]
-        base_theme["proxy_border"] = palette["outlineVariant"]
-
-        self._monet_qss = qss
+        self._apply_primary_style()
 
     def apply_appearance(self, appearance: str | None = None) -> None:
         appearance = appearance or self.runtime.config.appearance
         self._theme_name = _resolve_theme(appearance)
-        self._apply_accent_theme()
-        qss = getattr(self, "_monet_qss", None) or THEMES[self._theme_name]["qss"]
-        QApplication.instance().setStyleSheet(qss)
+        theme = self._theme_name
+        self.glass_shell.set_dark(_theme_is_dark(theme))
+        self.glass_shell.set_liquid(theme == "glass")
+        native = False
+        if sys.platform == "win32" and QApplication.platformName() == "windows":
+            native = apply_liquid_glass(int(self.winId()), dark=_theme_is_dark(theme), liquid=theme == "glass")
+        self.glass_shell.set_native_glass(native and theme == "glass")
+        QApplication.instance().setStyleSheet(THEMES[theme]["qss"])
         self._refresh_themed_widgets()
+        for label in self.findChildren(QLabel):
+            if label.property("mtSection"):
+                self._style_settings_section(label)
+        for line in self.findChildren(QFrame,"hairline"):
+            self._style_hairline(line)
+        self._refresh_settings_badges()
+        self._refresh_main_density()
 
     def _card(self, name: str = "card") -> QFrame:
         card = QFrame()
@@ -1719,73 +1742,92 @@ class MainWindow(QMainWindow):
         )
 
     def _build_main_page(self, layout: QVBoxLayout) -> None:
-        theme = THEMES[getattr(self, "_theme_name", "light")]
-
-        # --- AppBar: логотип + название + версия + кнопка настроек ---
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        logo = QLabel()
-        logo.setPixmap(_asset_icon().pixmap(28, 28))
-        logo.setFixedSize(28, 28)
-        header.addWidget(logo)
-        title = self._label("MTProxy", size=22, bold=True)
-        header.addWidget(title)
-        self.version_badge = QLabel(f"v{APP_PUBLIC_VERSION}")
-        self.version_badge.setStyleSheet(
-            f"background:{theme['badge_bg']};color:{theme['badge_fg']};"
-            "border-radius:12px;padding:4px 10px;font-weight:700;"
-        )
-        header.addWidget(self.version_badge)
-        header.addStretch(1)
-        self.settings_button = self._button("⚙ Настройки")
-        self.settings_button.setToolTip("Настройки")
-        self.settings_button.clicked.connect(self.open_settings)
-        header.addWidget(self.settings_button)
-        layout.addLayout(header)
-
-
-        # --- ProfileTile: карточка активного режима (клик открывает выбор режима) ---
-        self.profile_card = ClickableFrame()
-        self.profile_card.setObjectName("profileCard")
-        self.profile_card.setCursor(QCursor(Qt.PointingHandCursor))
-        self.profile_card.clicked.connect(self.open_mode_picker)
-        profile_layout = QHBoxLayout(self.profile_card)
-        profile_layout.setContentsMargins(16, 14, 16, 14)
-        profile_layout.setSpacing(10)
-        profile_text_col = QVBoxLayout()
-        profile_text_col.setSpacing(2)
-        self.profile_title = self._label("Режим работы", size=15, bold=True)
-        profile_text_col.addWidget(self.profile_title)
-        self.profile_subtitle = self._label("MTProxy Picker", size=11, soft=True)
-        profile_text_col.addWidget(self.profile_subtitle)
-        profile_layout.addLayout(profile_text_col, 1)
-        self.profile_arrow = self._label("▾", size=18, soft=True)
-        profile_layout.addWidget(self.profile_arrow)
+        layout.setContentsMargins(3, 2, 3, 4)
+        self.profile_card = self._card()
+        modes = QHBoxLayout(self.profile_card)
+        modes.setContentsMargins(4, 4, 4, 4)
+        modes.setSpacing(2)
+        self.modes = {}
+        for key, title in zip(("mtproxy_picker", "xray_core", "tg_ws_proxy"), ("Прокси", "sing-box", "Локальный")):
+            chip = QPushButton(title)
+            chip.setObjectName("modeChip")
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setCheckable(True)
+            chip.setAutoExclusive(True)
+            chip.clicked.connect(lambda _, k=key: self.change_active_mode(MODE_LABELS[k]))
+            self.modes[key] = chip
+            modes.addWidget(chip, 1)
         layout.addWidget(self.profile_card)
 
-        # --- Прогресс ---
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
-        self.progress.setVisible(False)
-        layout.addWidget(self.progress)
-        self.progress_text = self._label("Готов к обновлению", soft=True)
-        layout.addWidget(self.progress_text)
-        self.thread_text = self._label("Telegram-источники еще не проверялись", size=11, soft=True)
-        layout.addWidget(self.thread_text)
-
-        # --- Большая круглая кнопка подключения (как в Hiddify) ---
+        self.active_card = ClickableFrame()
+        self.active_card.setObjectName("activeCard")
+        self.active_card.setCursor(Qt.PointingHandCursor)
+        self.active_card.clicked.connect(self.open_proxy_picker)
+        row = QHBoxLayout(self.active_card)
+        row.setContentsMargins(14, 9, 10, 9)
+        details = QVBoxLayout()
+        details.setSpacing(2)
+        self.route_caption = self._label("Сервер", size=11, soft=True)
+        self.active_proxy = self._label("Автовыбор", size=15, bold=True)
+        self.active_proxy.setWordWrap(False)
+        self.active_proxy.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        details.addWidget(self.route_caption)
+        details.addWidget(self.active_proxy)
+        row.addLayout(details, 1)
+        self.choose_proxy_button = self._button("Сменить", soft=True)
+        self.choose_proxy_button.clicked.connect(self.open_proxy_picker)
+        self.active_proxy.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.active_proxy.customContextMenuRequested.connect(self._upstream_menu)
+        row.addWidget(self.choose_proxy_button)
+        layout.addWidget(self.active_card)
+        layout.addStretch(1)
         self.primary_button = ConnectionButton()
-        self.primary_button.set_state(False)
-        self.primary_button.setProperty("started", "false")
         self.primary_button.clicked.connect(self.primary_action)
         layout.addWidget(self.primary_button, 0, Qt.AlignHCenter)
-        self.primary_hint = self._label("Запускает или останавливает только выбранный режим.", soft=True)
-        layout.addWidget(self.primary_hint)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(3)
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        self.progress_text = self._label("Готов к обновлению", size=11, soft=True)
+        self.progress_text.setAlignment(Qt.AlignCenter)
+        self.progress_text.setFixedHeight(32)
+        self.progress_text.setWordWrap(True)
+        layout.addWidget(self.progress_text)
+        layout.addStretch(1)
 
-        # --- Кнопки действий: Обновить / Подключиться ---
+        stats = self._card()
+        grid = QHBoxLayout(stats)
+        grid.setContentsMargins(6, 8, 6, 8)
+        grid.setSpacing(2)
+        def metric(title, callback=None):
+            cell = ClickableFrame()
+            if callback:
+                cell.setCursor(Qt.PointingHandCursor)
+                cell.clicked.connect(callback)
+            col = QVBoxLayout(cell)
+            col.setContentsMargins(0,0,0,0)
+            col.setSpacing(2)
+            caption = self._label(title, size=11, soft=True)
+            val = self._label("—", size=13, bold=True)
+            val.setWordWrap(False)
+            for label in (caption, val):
+                label.setAlignment(Qt.AlignCenter)
+                col.addWidget(label)
+            grid.addWidget(cell, 3 if callback else 4)
+            return caption, val
+        self.pool_caption, self.pool_value = metric("В пуле", self.open_proxy_picker)
+        self.delay_title, self.ping_value = metric("Пинг", self.sort_proxy_pool)
+        self.speed_title, self.speed_value = metric("Загрузка")
+        self.upload_title, self.upload_value = metric("Отдача")
+        layout.addWidget(stats)
         actions_row = QHBoxLayout()
-        actions_row.setSpacing(8)
+        actions_row.setSpacing(6)
+        self.local_address = self._button("127.0.0.1:1443", soft=True)
+        self.local_address.clicked.connect(self.copy_local_link)
+        self.local_address.setToolTip("Скопировать ссылку для Telegram")
+        actions_row.addWidget(self.local_address, 3)
         self.refresh_button = QToolButton(self)
         self.refresh_button.setText("Обновить")
         self.refresh_button.setObjectName("soft")
@@ -1805,110 +1847,140 @@ class MainWindow(QMainWindow):
         self.refresh_menu.addAction(self.refresh_pool_action)
         self.refresh_menu.addAction(self.refresh_stress_action)
         self.refresh_button.setMenu(self.refresh_menu)
-        self.connect_button = self._button("Подключиться", accent=True)
+        self.connect_button = self._button("Подключить", accent=True)
+        self.connect_button.setToolTip("Открыть ссылку в Telegram")
         self.connect_button.clicked.connect(self.connect_local_proxy)
         self.refresh_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.connect_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        actions_row.addWidget(self.refresh_button, 1)
-        actions_row.addWidget(self.connect_button, 1)
+        actions_row.addWidget(self.refresh_button, 2)
+        actions_row.addWidget(self.connect_button, 2)
         layout.addLayout(actions_row)
-
-
-        # --- Стат-карточки (Рабочих / Пинг / Скорость) ---
-        stats = QGridLayout()
-        stats.setSpacing(8)
-        self._stat_cards: list[QFrame] = []
-        self.pool_value = self._stat_card(stats, 0, "Рабочих")
-
-        # --- Карточка «Пинг», клик = сортировка по пингу ---
-        self.delay_card = ClickableFrame()
-        self.delay_card.setObjectName("delayCard")
-        self.delay_card.setCursor(QCursor(Qt.PointingHandCursor))
-        self.delay_card.clicked.connect(self.sort_proxy_pool)
-        self._stat_cards.append(self.delay_card)
-        self.delay_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.delay_card.setMinimumHeight(86)
-        self.delay_card.setMaximumHeight(96)
-        delay_layout = QVBoxLayout(self.delay_card)
-        delay_layout.setContentsMargins(12, 10, 12, 10)
-        self.delay_title = self._label("Пинг", size=10, soft=True)
-        delay_layout.addWidget(self.delay_title)
-        self.ping_value = self._label("n/a", size=14, bold=True)
-        delay_layout.addWidget(self.ping_value)
-        stats.addWidget(self.delay_card, 0, 1)
-        self._apply_delay_card_style()
-
-        self.speed_value = self._stat_card(stats, 2, "Скорость", value_size=16)
-        layout.addLayout(stats)
-
-        # --- Футер: активный upstream + статистика ---
-        self.active_card = ClickableFrame()
-        self.active_card.setObjectName("activeCard")
-        self.active_card.setCursor(QCursor(Qt.PointingHandCursor))
-        self.active_card.clicked.connect(self.open_proxy_picker)
-        active_layout = QVBoxLayout(self.active_card)
-        active_layout.setContentsMargins(16, 12, 16, 12)
-        active_layout.setSpacing(4)
-        top = QHBoxLayout()
-        top.addWidget(self._label("Активный upstream", size=13, bold=True))
-        top.addStretch(1)
-        self.choose_proxy_button = self._button("Выбрать", soft=True)
-        self.choose_proxy_button.clicked.connect(self.open_proxy_picker)
-        top.addWidget(self.choose_proxy_button)
-        active_layout.addLayout(top)
-        self.active_proxy = self._label("Еще не выбран")
-        active_layout.addWidget(self.active_proxy)
-        self.active_hint = self._label("Нажмите, чтобы открыть пул и выбрать upstream", size=10, soft=True)
-        active_layout.addWidget(self.active_hint)
-        self.footer_info = self._label("Стартовая инициализация", size=11, soft=True)
-        active_layout.addWidget(self.footer_info)
-        layout.addWidget(self.active_card)
-
-        layout.addStretch(1)
-
-        self._wrapping_labels = [
-            self.primary_hint,
-            self.progress_text,
-            self.thread_text,
-            self.active_proxy,
-            self.active_hint,
-            self.footer_info,
-        ]
         self._refresh_main_density()
 
-    def _stat_card(self, grid: QGridLayout, column: int, title: str, *, value_size: int = 18) -> QLabel:
-        card = self._card()
-        self._stat_cards.append(card)
-        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        card.setMinimumHeight(86)
-        card.setMaximumHeight(96)
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 10, 12, 10)
-        title_label = self._label(title, size=10, soft=True)
-        card_layout.addWidget(title_label)
-        if title == "Скорость":
-            self.speed_title = title_label
-        value = self._label("n/a", size=value_size, bold=True)
-        card_layout.addWidget(value)
-        grid.addWidget(card, 0, column)
-        return value
+    def _upstream_menu(self, point):
+        if self._upstream:
+            menu = QMenu(self.active_proxy)
+            menu.addAction("Скопировать ссылку сервера", lambda: QApplication.clipboard().setText(self._upstream))
+            menu.exec(self.active_proxy.mapToGlobal(point))
+            menu.deleteLater()
+
+    def _navigate(self, key):
+        self.show_from_tray()
+        if key == "main":
+            self.stack.setCurrentWidget(self.main_page)
+            return
+        if self.stack.currentWidget() != self.settings_page:
+            self.open_settings()
+        self.show_settings_page(key)
+
+    def _first_run(self):
+        marker = self.runtime.state_root / "welcome-v2.done"
+        if marker.exists() or self.runtime.config.start_minimized_to_tray or not self.isVisible() or self.stack.currentWidget() != self.main_page:
+            return
+        self.show_info("Как подключить Telegram", "Выберите режим. Если прокси остановлен, нажмите «Пуск». Когда он заработает, нажмите «Подключить» и подтвердите в Telegram. Нажатие на адрес слева копирует ссылку.")
+        with contextlib.suppress(OSError):
+            marker.touch()
+
+    def _build_nav_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("navBar")
+        bar.setAttribute(Qt.WA_StyledBackground, True)
+        bar.setFixedHeight(52)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(6, 3, 6, 8)
+        layout.setSpacing(4)
+        self.nav_buttons: dict[str, QPushButton] = {}
+        for key, title in (("home", "Главная"), ("sources", "Источники"), ("logs", "Логи"), ("settings", "Настройки")):
+            button = QPushButton(title)
+            button.setObjectName("navBtn")
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, nav_key=key: self._open_nav(nav_key))
+            layout.addWidget(button, 1)
+            self.nav_buttons[key] = button
+        self.nav_buttons["home"].setChecked(True)
+        return bar
+
+    def _open_nav(self, key):
+        if key == "home":
+            if self.stack.currentWidget() == self.settings_page and self._settings_have_changes():
+                self.show_confirm("Несохранённые изменения", "Выйти без сохранения?",on_yes=lambda _:self._discard_settings())
+                self._sync_screen()
+                return
+            self.stack.setCurrentWidget(self.main_page)
+        else:
+            self._navigate({"settings":"home"}.get(key,key))
+        self._sync_screen()
+
+    def _discard_settings(self):
+        self._refresh_settings_from_config()
+        self.stack.setCurrentWidget(self.main_page)
+
+    def _sync_screen(self,*_):
+        main = self.stack.currentWidget() == self.main_page
+        self.profile_subtitle.setVisible(main)
+        if self.stack.currentWidget() == self.settings_page:
+            self._sync_nav_for_page(next((k for k,w in self.settings_pages.items() if w == self.settings_stack.currentWidget()),"home"))
+        else:
+            self._sync_nav("home")
+
+    def _sync_nav(self, key: str) -> None:
+        for nav_key, button in getattr(self, "nav_buttons", {}).items():
+            button.setChecked(nav_key == key)
+
+    def _sync_nav_for_page(self, key: str) -> None:
+        if key == "sources":
+            self._sync_nav("sources")
+        elif key == "logs":
+            self._sync_nav("logs")
+        elif self.stack.currentWidget() is self.settings_page:
+            self._sync_nav("settings")
+
+    def _refresh_settings_badges(self) -> None:
+        if hasattr(self, "settings_telegram_badge"):
+            authorized = bool(getattr(self, "_telegram_authorized", False))
+            self.settings_telegram_badge.setText("Активна" if authorized else ("Сохранена" if self.account.path.exists() else "Нет сессии"))
+            dark = _theme_is_dark(getattr(self, "_theme_name", "light"))
+            idle_bg = "rgba(255,255,255,16)" if dark else "#E4E8F0"
+            idle_fg = "rgba(255,255,255,160)" if dark else "#5C616C"
+            self.settings_telegram_badge.setStyleSheet(
+                "background: rgba(74,222,128,36); color: #4ADE80; border-radius: 8px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                if authorized
+                else f"background: {idle_bg}; color: {idle_fg}; border-radius: 8px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+            )
+        if hasattr(self, "settings_pool_badge"):
+            count = 0
+            if hasattr(self, "pool_value"):
+                digits = "".join(ch for ch in self.pool_value.text() if ch.isdigit())
+                count = int(digits) if digits else 0
+            self.settings_pool_badge.setText(f"В пуле: {count}")
+            dark = _theme_is_dark(getattr(self, "_theme_name", "light"))
+            self.settings_pool_badge.setStyleSheet(
+                "background: rgba(91,140,255,36); color: #93C5FD; border-radius: 8px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                if dark
+                else "background: rgba(97,88,199,28); color: #6158C7; border-radius: 8px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+            )
 
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         header = QHBoxLayout()
-        self.settings_title = self._label("Настройки", size=24, bold=True)
-        self.settings_back = self._button("←")
+        header.setSpacing(8)
+        self.settings_back = QPushButton("←")
         self.settings_back.setToolTip("Назад")
-        self.settings_back.setMinimumWidth(44)
-        self.settings_back.setMaximumWidth(44)
-        self.settings_back.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.settings_back.setFixedSize(32, 32)
         self.settings_back.clicked.connect(self.settings_back_action)
-        header.addWidget(self.settings_title, 1)
+        self.settings_title = self._label("Настройки", size=18, bold=True)
         header.addWidget(self.settings_back)
+        header.addWidget(self.settings_title, 1)
+        self.save_settings_button = self._button("Сохранить", accent=True)
+        self.save_settings_button.setFixedHeight(32)
+        self.save_settings_button.setMinimumWidth(96)
+        self.save_settings_button.clicked.connect(self.settings_primary_action)
+        header.addWidget(self.save_settings_button)
         layout.addLayout(header)
 
         self.settings_stack = QStackedWidget()
@@ -1917,6 +1989,7 @@ class MainWindow(QMainWindow):
             "home": self.settings_home,
             "general": self._settings_general(),
             "routing": self._settings_routing(),
+            "mode": self._settings_mode(),
             "xray": self._settings_xray(),
             "tgws": self._settings_tg_ws(),
             "telegram": self._settings_telegram(),
@@ -1930,15 +2003,8 @@ class MainWindow(QMainWindow):
             self.settings_stack.addWidget(widget)
         self.settings_stack.setObjectName("page")
         layout.addWidget(self.settings_stack, 1)
-
-        footer = QHBoxLayout()
-        open_list = self._button("Открыть папку list")
-        open_list.clicked.connect(self.open_output_folder)
-        self.save_settings_button = self._button("Сохранить", accent=True)
-        self.save_settings_button.clicked.connect(self.settings_primary_action)
-        footer.addWidget(open_list)
-        footer.addWidget(self.save_settings_button)
-        layout.addLayout(footer)
+        self.settings_back.hide()
+        self.save_settings_button.hide()
         self._connect_settings_dirty_watchers()
         return page
 
@@ -1954,15 +2020,13 @@ class MainWindow(QMainWindow):
             self.auto_update_check,
             self.tg_ws_cfproxy_enabled,
             self.tg_ws_cfproxy_priority,
+            self.tg_ws_cfproxy_h2_media,
+            self.tg_ws_disable_secure,
             self.tg_ws_proxy_protocol,
-            self.telegram_api_proxy_enabled,
-            self.telegram_sources_enabled,
-            self.deep_media_enabled,
-            self.rf_whitelist_check_enabled,
         ):
             widget.toggled.connect(self._settings_form_changed)
 
-        for widget in (*self.source_checks.values(), *self.telegram_source_checks.values()):
+        for widget in (*self.source_checks.values(),):
             widget.toggled.connect(self._settings_form_changed)
 
         for widget in (
@@ -1975,13 +2039,10 @@ class MainWindow(QMainWindow):
         for widget in (
             self.local_host,
             self.local_secret,
-            self.telegram_api_id,
-            self.telegram_api_hash,
-            self.telegram_api_proxy,
-            self.telegram_phone,
             self.xray_socks_host,
             self.tg_ws_host,
             self.tg_ws_secret,
+            self.tg_ws_cfproxy_worker_domain,
             self.tg_ws_cfproxy_user_domain,
             self.tg_ws_fake_tls_domain,
         ):
@@ -1994,8 +2055,6 @@ class MainWindow(QMainWindow):
 
         for widget in (
             self.local_port,
-            self.telegram_max_messages,
-            self.telegram_max_proxies,
             self.duration,
             self.timeout,
             self.workers,
@@ -2005,6 +2064,7 @@ class MainWindow(QMainWindow):
             self.xray_probe_workers,
             self.xray_probe_timeout,
             self.xray_max_servers,
+            self.xray_stress_limit,
             self.tg_ws_port,
             self.tg_ws_buf_kb,
             self.tg_ws_pool_size,
@@ -2038,7 +2098,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "save_settings_button"):
             return
         dirty = self._settings_have_changes()
-        self.save_settings_button.setText("Сохранить" if dirty else "Закрыть")
+        self.save_settings_button.setVisible(dirty)
+        self.save_settings_button.setText("Сохранить")
         self.save_settings_button.setObjectName("accent" if dirty else "soft")
         self.save_settings_button.style().unpolish(self.save_settings_button)
         self.save_settings_button.style().polish(self.save_settings_button)
@@ -2050,100 +2111,382 @@ class MainWindow(QMainWindow):
         else:
             self.stack.setCurrentWidget(self.main_page)
 
+    def _style_hairline(self, line: QFrame) -> None:
+        dark = _theme_is_dark(getattr(self, "_theme_name", "light"))
+        line.setStyleSheet(
+            "background: rgba(255, 255, 255, 20); border: none;"
+            if dark
+            else "background: #D8DCE6; border: none;"
+        )
+
+    def _hairline(self) -> QFrame:
+        line = QFrame()
+        line.setObjectName("hairline")
+        line.setFixedHeight(1)
+        self._style_hairline(line)
+        return line
+
+    def _style_settings_section(self, label: QLabel) -> None:
+        dark = _theme_is_dark(getattr(self, "_theme_name", "light"))
+        color = "rgba(255,255,255,140)" if dark else "#5C616C"
+        label.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700; padding: 8px 4px 2px 4px;")
+
+    def _settings_section(self, title: str) -> QLabel:
+        label = self._label(title, size=11, soft=True)
+        label.setProperty("mtSection", True)
+        self._style_settings_section(label)
+        return label
+
+    def _settings_page(self) -> tuple[QWidget, QVBoxLayout]:
+        page, layout = self._page()
+        layout.setContentsMargins(0, 0, 4, 8)
+        layout.setSpacing(6)
+        return page, layout
+
+    def _settings_note(self, text: str) -> QLabel:
+        label = self._label(text, size=11, soft=True)
+        label.setContentsMargins(12, 6, 12, 8)
+        return label
+
+    def _inset_hairline(self) -> QWidget:
+        wrap = QWidget()
+        wrap.setObjectName("inlineRow")
+        wrap.setFixedHeight(1)
+        layout = QHBoxLayout(wrap)
+        layout.setContentsMargins(12, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._hairline())
+        return wrap
+
+    def _settings_nav_row(
+        self,
+        title: str,
+        page_key: str | None = None,
+        *,
+        badge_attr: str | None = None,
+        detail: str = "",
+        on_click=None,
+        mark_attr: str | None = None,
+    ) -> QWidget:
+        clickable = on_click is not None or bool(page_key)
+        row: QWidget = ClickableFrame() if clickable else QWidget()
+        row.setObjectName("settingsRow")
+        row.setCursor(QCursor(Qt.PointingHandCursor if clickable else Qt.ArrowCursor))
+        row.setFixedHeight(43)
+        if on_click is not None:
+            row.clicked.connect(on_click)
+        elif page_key:
+            row.clicked.connect(lambda checked=False, key=page_key: self.show_settings_page(key))
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(8)
+        title_label = self._label(title, size=13, bold=True)
+        title_label.setWordWrap(False)
+        layout.addWidget(title_label, 1)
+        if detail:
+            detail_label = self._label(detail, size=11, soft=True)
+            detail_label.setWordWrap(False)
+            layout.addWidget(detail_label)
+        if badge_attr:
+            badge = QLabel("")
+            badge.setObjectName("statusChip")
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setFixedHeight(25)
+            setattr(self, badge_attr, badge)
+            layout.addWidget(badge)
+        if mark_attr:
+            mark = self._label("", size=13, bold=True)
+            mark.setWordWrap(False)
+            setattr(self, mark_attr, mark)
+            layout.addWidget(mark)
+        if clickable:
+            layout.addWidget(self._label("›", size=16, soft=True))
+        return row
+
+    def _settings_switch_row(self, switch: ToggleSwitch) -> QWidget:
+        wrap = QWidget()
+        wrap.setObjectName("inlineRow")
+        wrap.setFixedHeight(46)
+        layout = QHBoxLayout(wrap)
+        layout.setContentsMargins(12, 0, 12, 0)
+        switch.setMinimumHeight(46)
+        switch.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        layout.addWidget(switch)
+        return wrap
+
+    def _settings_kv_row(self, label: str, widget: QWidget, *, wide: bool = False) -> QWidget:
+        row = QWidget()
+        row.setObjectName("inlineRow")
+        row.setFixedHeight(43)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(8)
+        caption = self._label(label, size=12)
+        caption.setWordWrap(False)
+        layout.addWidget(caption)
+        widget.setMinimumWidth(0)
+        widget.setFixedHeight(28)
+        if wide:
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            layout.addWidget(widget, 1)
+        else:
+            widget.setMaximumWidth(168)
+            widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+            layout.addStretch(1)
+            layout.addWidget(widget)
+        tooltip = str(widget.toolTip() or "").strip()
+        if tooltip and bool(widget.property("showHelp")):
+            layout.addWidget(self._help_marker(tooltip), 0)
+        return row
+
+    def _settings_action_row(self, title: str, *buttons: QPushButton) -> QWidget:
+        row = QWidget()
+        row.setObjectName("inlineRow")
+        row.setFixedHeight(43)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(12, 0, 8, 0)
+        layout.setSpacing(6)
+        caption = self._label(title, size=12, bold=True)
+        caption.setWordWrap(False)
+        layout.addWidget(caption, 1)
+        for button in buttons:
+            button.setFixedHeight(28)
+            layout.addWidget(button)
+        return row
+
+    def _settings_group(self, rows: list[QWidget]) -> QFrame:
+        card = self._card("settingsGroup")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(0)
+        for index, row in enumerate(rows):
+            layout.addWidget(row)
+            if index < len(rows) - 1:
+                layout.addWidget(self._inset_hairline())
+        return card
+
     def _settings_home(self) -> QWidget:
         page, layout = self._page()
-        layout.setSpacing(8)
-        layout.addWidget(self._label("Основные", size=11, soft=True))
-        for key, title, subtitle in [
-            ("general", "Общие", "Приложение и обновления"),
-            ("routing", "Маршрутизация", "Local frontend и balancer"),
-            ("sources", "Источники", "Web-списки и проверка"),
-            ("telegram", "Telegram", "Авторизация и Telegram-источники"),
-            ("pool", "Пул", "Рабочие upstream"),
-            ("logs", "Логи", "Последние события"),
-        ]:
-            row = ClickableFrame()
-            row.setObjectName("rowCard")
-            row.setCursor(QCursor(Qt.PointingHandCursor))
-            row.setFixedHeight(68)
-            row.clicked.connect(lambda checked=False, page_key=key: self.show_settings_page(page_key))
-            row_layout = QVBoxLayout(row)
-            row_layout.setContentsMargins(16, 8, 16, 8)
-            top = QHBoxLayout()
-            top.addWidget(self._label(title, size=16, bold=True))
-            top.addStretch(1)
-            top.addWidget(self._label("›", size=22, soft=True))
-            row_layout.addLayout(top)
-            row_layout.addWidget(self._label(subtitle, size=11, soft=True))
-            layout.addWidget(row)
-        layout.addWidget(self._label("Режимы", size=11, soft=True))
-        for key, title, subtitle in [
-            ("xray", "sing-box", "VPN-подписки и локальный SOCKS"),
-            ("tgws", "Локальный прокси", "WebSocket bridge, Cloudflare и Fake TLS"),
-        ]:
-            row = ClickableFrame()
-            row.setObjectName("rowCard")
-            row.setCursor(QCursor(Qt.PointingHandCursor))
-            row.setFixedHeight(68)
-            row.clicked.connect(lambda checked=False, page_key=key: self.show_settings_page(page_key))
-            row_layout = QVBoxLayout(row)
-            row_layout.setContentsMargins(16, 8, 16, 8)
-            top = QHBoxLayout()
-            top.addWidget(self._label(title, size=16, bold=True))
-            top.addStretch(1)
-            top.addWidget(self._label("›", size=22, soft=True))
-            row_layout.addLayout(top)
-            row_layout.addWidget(self._label(subtitle, size=11, soft=True))
-            layout.addWidget(row)
-        layout.addWidget(self._label("Дополнительно", size=11, soft=True))
-        for key, title, subtitle in [
-            ("about", "О приложении", "Ссылки и информация"),
-        ]:
-            row = ClickableFrame()
-            row.setObjectName("rowCard")
-            row.setCursor(QCursor(Qt.PointingHandCursor))
-            row.setFixedHeight(68)
-            row.clicked.connect(lambda checked=False, page_key=key: self.show_settings_page(page_key))
-            row_layout = QVBoxLayout(row)
-            row_layout.setContentsMargins(16, 8, 16, 8)
-            top = QHBoxLayout()
-            top.addWidget(self._label(title, size=16, bold=True))
-            top.addStretch(1)
-            top.addWidget(self._label("›", size=22, soft=True))
-            row_layout.addLayout(top)
-            row_layout.addWidget(self._label(subtitle, size=11, soft=True))
-            layout.addWidget(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self._settings_section("ОСНОВНЫЕ"))
+        layout.addWidget(self._settings_group([
+            self._settings_nav_row("Общие", "general"),
+            self._settings_nav_row("Маршрутизация", "routing", detail="адрес и выбор сервера"),
+            self._settings_nav_row("Режим работы", "mode", detail="три режима"),
+        ]))
+        layout.addWidget(self._settings_section("ИСТОЧНИКИ И СЕССИИ"))
+        layout.addWidget(self._settings_group([
+            self._settings_nav_row("Источники", "sources", detail="Web-списки"),
+            self._settings_nav_row("Telegram", "telegram", badge_attr="settings_telegram_badge"),
+            self._settings_nav_row("Пул серверов", "pool", badge_attr="settings_pool_badge"),
+        ]))
+        layout.addWidget(self._settings_section("СИСТЕМА"))
+        layout.addWidget(self._settings_group([
+            self._settings_nav_row("Логи", "logs", detail="Последние события"),
+            self._settings_nav_row("Папка конфигурации", on_click=self.open_output_folder, detail="list"),
+            self._settings_nav_row("О приложении", "about"),
+        ]))
         layout.addStretch(1)
         return page
 
+    def _sync_mode_page_marks(self) -> None:
+        active = str(getattr(self.runtime.config, "active_mode", "mtproxy_picker") or "mtproxy_picker")
+        for key, attr in (
+            ("mtproxy_picker", "mode_mark_picker"),
+            ("xray_core", "mode_mark_xray"),
+            ("tg_ws_proxy", "mode_mark_local"),
+        ):
+            mark = getattr(self, attr, None)
+            if mark is not None:
+                mark.setText("✓" if key == active else "")
+
+    def _settings_mode(self) -> QWidget:
+        page, layout = self._settings_page()
+        if not hasattr(self, "routing_mode_combo"):
+            self.routing_mode_combo = self._combo([MODE_LABELS[key] for key in ("mtproxy_picker", "xray_core", "tg_ws_proxy")])
+            self.routing_mode_combo.currentTextChanged.connect(self.change_active_mode)
+        self.routing_mode_combo.hide()
+        layout.addWidget(self._settings_section("РЕЖИМ"))
+        layout.addWidget(self._settings_group([
+            self._settings_nav_row(
+                "Подбор прокси",
+                on_click=lambda: self.change_active_mode(MODE_LABELS["mtproxy_picker"]),
+                mark_attr="mode_mark_picker",
+            ),
+            self._settings_nav_row(
+                "sing-box",
+                on_click=lambda: self.change_active_mode(MODE_LABELS["xray_core"]),
+                mark_attr="mode_mark_xray",
+            ),
+            self._settings_nav_row(
+                "Локальный прокси",
+                on_click=lambda: self.change_active_mode(MODE_LABELS["tg_ws_proxy"]),
+                mark_attr="mode_mark_local",
+            ),
+        ]))
+        layout.addWidget(self._settings_section("ПАРАМЕТРЫ"))
+        layout.addWidget(self._settings_group([
+            self._settings_nav_row("Параметры sing-box", "xray"),
+            self._settings_nav_row("Параметры локального прокси", "tgws"),
+        ]))
+        layout.addStretch(1)
+        self._sync_mode_page_marks()
+        return page
+
+    def _settings_telegram(self):
+        page, layout = self._settings_page()
+        self.tg_status = self._settings_note("Вход необязателен. Прокси работают без аккаунта.")
+        self.tg_status.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.tg_status)
+        self.tg_proxy = ToggleSwitch("Через прокси из пула")
+        layout.addWidget(self._settings_group([self._settings_switch_row(self.tg_proxy)]))
+        self.tg_fields = {}
+        self.tg_buttons = {}
+        def field(key, title, masked=False):
+            edit = QLineEdit()
+            if masked:
+                edit.setEchoMode(QLineEdit.Password)
+            edit.setMaxLength(256)
+            self.tg_fields[key] = edit
+            return self._settings_kv_row(title, edit, wide=True)
+        def action(key, title):
+            button = self._button(title, soft=key not in ("code","login"))
+            self.tg_buttons[key] = button
+            button.clicked.connect(lambda checked=False, k=key:self._telegram_action(k))
+            return button
+        self.tg_login_group = self._settings_group([
+            self._settings_nav_row("Получить API ID и Hash", detail="my.telegram.org", on_click=lambda: QDesktopServices.openUrl(QUrl("https://my.telegram.org/apps"))),
+            field("id","API ID"),field("hash","API Hash",True),field("phone","Телефон"),
+            self._settings_action_row("",action("code","Запросить код")),
+        ])
+        self.tg_code_group = self._settings_group([
+            field("code","Код",True),field("password","Пароль 2FA",True),
+            self._settings_action_row("",action("login","Войти")),
+        ])
+        self.tg_session_group = self._settings_group([
+            self._settings_action_row("Сессия",action("status","Проверить"),action("logout","Выйти")),
+            self._settings_action_row("Пул MTProxy",action("saved","В Избранное")),
+            self._settings_action_row("Медиа",action("media","Проверить скорость")),
+        ])
+        self.tg_sources = QPlainTextEdit()
+        self.tg_sources.setPlaceholderText("Ссылки t.me на каналы или обсуждения, по одной в строке")
+        self.tg_sources.setFixedHeight(90)
+        self.tg_sources.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tg_sources_group = self._settings_group([
+            self._settings_note("Прочитать указанные источники и проверить новые прокси"),
+            self.tg_sources,self._settings_action_row("",action("collect","Собрать прокси")),
+        ])
+        for item in (self.tg_login_group,self.tg_code_group,self.tg_session_group,self.tg_sources_group):
+            layout.addWidget(item)
+        layout.addWidget(self._settings_note("Сессия и ключи API сохраняются на этом устройстве. Код и пароль 2FA не записываются. Запросы к аккаунту выполняются только по вашей команде."))
+        layout.addStretch(1)
+        self.tg_timer = QTimer(self)
+        self.tg_timer.setInterval(1000)
+        self.tg_timer.timeout.connect(self._telegram_controls)
+        self._tg_wait = 0
+        if self.account.path.exists():
+            self.tg_status.setText("Сессия сохранена. Нажмите «Проверить», чтобы подтвердить вход.")
+        self._telegram_controls()
+        return page
+
+    def _telegram_controls(self):
+        stored = self.account.path.exists()
+        pending = self.account.pending is not None
+        self.tg_login_group.setVisible(not stored)
+        self.tg_code_group.setVisible(pending and not stored)
+        self.tg_session_group.setVisible(stored)
+        self.tg_sources_group.setVisible(stored)
+        left = max(0, int(self._tg_wait - time.monotonic() + .99))
+        for key, button in self.tg_buttons.items():
+            button.setEnabled(not self._tg_busy and not (key == "code" and left))
+        if not left:
+            self.tg_timer.stop()
+        self.tg_buttons["code"].setText(f"Повтор через {left} с" if left else ("Другой способ" if pending else "Запросить код"))
+        self.tg_proxy.setEnabled(not self._tg_busy)
+        for field in self.tg_fields.values():
+            field.setEnabled(not self._tg_busy)
+        needs_password = pending and self.account.pending[1] is None
+        self.tg_fields["code"].setEnabled(not self._tg_busy and not needs_password)
+        self.tg_fields["password"].setEnabled(not self._tg_busy and needs_password)
+        self._refresh_settings_badges()
+
+    def _telegram_action(self, key, confirmed=False):
+        if self._tg_busy:
+            return
+        prompts = {
+            "saved":"Отправить ссылки из пула MTProxy в ваше «Избранное» Telegram?",
+            "media":"Проверить первый подходящий прокси? Приложение загрузит образцы видео из публичных каналов и передаст тестовый файл в Telegram без отправки сообщения.",
+            "logout":"Завершить эту сессию Telegram и удалить её сохранённые данные?",
+        }
+        if key in prompts and not confirmed:
+            self.show_confirm("Telegram",prompts[key],on_yes=lambda _:self._telegram_action(key,True))
+            return
+        if key == "collect" and self._warn_runtime_busy():
+            return
+        fields = {k:field.text() for k,field in self.tg_fields.items()}
+        fields.update(use_proxy=self.tg_proxy.isChecked(),sources=self.tg_sources.toPlainText())
+        self.tg_fields["password"].clear()
+        if key == "code":
+            self.tg_fields["code"].clear()
+        self._tg_busy = True
+        self.tg_status.setText("Выполняется запрос к Telegram…")
+        self._telegram_controls()
+        self.run_task("telegram_collect" if key=="collect" else "telegram_account",
+                      lambda:self.account.execute(self.runtime,key,fields),
+                      on_success=self._telegram_result,
+                      on_error=lambda _: self._telegram_result({"error":"Не удалось выполнить запрос."}))
+
+    def _telegram_result(self,result):
+        self._tg_busy = False
+        text = result.get("error") or result.get("message")
+        if result.get("code_sent"):
+            self._tg_wait = time.monotonic()+result["wait"]
+            self.tg_timer.start()
+            self.tg_fields["code"].clear()
+            text = "Код отправлен. Проверьте Telegram или SMS."
+        if result.get("password_required"):
+            self.tg_fields["code"].clear()
+            text = "Введите пароль двухэтапной аутентификации и нажмите «Войти»."
+        if "authorized" in result:
+            self._telegram_authorized = result["authorized"]
+            text = "Сессия активна" if self._telegram_authorized else "Вход не выполнен"
+            self._tg_wait = 0
+            for field in self.tg_fields.values():
+                field.clear()
+            if not self._telegram_authorized:
+                self.tg_sources.clear()
+        self.tg_status.setText(text or "Готово")
+        self._telegram_controls()
+
     def _settings_general(self) -> QWidget:
-        page, layout = self._page()
-        card = self._card()
-        form = QVBoxLayout(card)
-        form.setContentsMargins(16, 16, 16, 16)
-        form.setSpacing(10)
-        form.addWidget(self._label("Поведение приложения", size=16, bold=True))
-        self.autostart_check = QCheckBox("Запускать вместе с Windows")
-        self.start_minimized_check = QCheckBox("Стартовать свернутым в трей")
-        self.auto_start_local_check = QCheckBox("Автостарт локального proxy frontend")
+        page, layout = self._settings_page()
+        self.autostart_check = ToggleSwitch("Запуск вместе с Windows")
+        self.start_minimized_check = ToggleSwitch("Старт свёрнутым в трей")
+        self.auto_start_local_check = ToggleSwitch("Автостарт локального proxy frontend")
         self.auto_start_local_check.setVisible(False)
-        self.auto_update_check = QCheckBox("Обновления при запуске")
+        self.auto_update_check = ToggleSwitch("Обновления при запуске")
         self.autostart_check.setToolTip("Добавляет приложение в автозагрузку Windows.")
-        self.start_minimized_check.setToolTip("После запуска прячет окно в трей. По умолчанию выключено.")
+        self.start_minimized_check.setToolTip("После запуска прячет окно в трей.")
         self.auto_update_check.setToolTip("При запуске проверяет новую версию на GitHub.")
-        for widget in (self.autostart_check, self.start_minimized_check, self.auto_update_check):
-            form.addWidget(widget)
+        layout.addWidget(self._settings_section("ПОВЕДЕНИЕ"))
+        layout.addWidget(self._settings_group([
+            self._settings_switch_row(self.autostart_check),
+            self._settings_switch_row(self.start_minimized_check),
+            self._settings_switch_row(self.auto_update_check),
+        ]))
         self.appearance_combo = self._combo(list(APPEARANCE_LABELS.values()))
-        self.appearance_combo.setToolTip("Авто следует системной теме; светлая и темная фиксируют оформление.")
+        self.appearance_combo.setToolTip("Авто следует системной теме; светлая, тёмная и Liquid Glass фиксируют оформление.")
         self.appearance_combo.currentTextChanged.connect(
             lambda text: self.apply_appearance(APPEARANCE_BY_LABEL.get(text, "auto"))
         )
         self.close_combo = self._combo(list(CLOSE_LABELS.values()))
         self.close_combo.setToolTip("Определяет действие при закрытии окна: спросить, свернуть в трей или выйти.")
-        form.addLayout(self._form_row("Тема", self.appearance_combo))
-        form.addLayout(self._form_row("При закрытии окна", self.close_combo))
-        layout.addWidget(card)
-
+        layout.addWidget(self._settings_section("ОКНО"))
+        layout.addWidget(self._settings_group([
+            self._settings_kv_row("Тема", self.appearance_combo, wide=True),
+            self._settings_kv_row("При закрытии", self.close_combo, wide=True),
+        ]))
         updates = self._card()
         updates_form = QVBoxLayout(updates)
         updates_form.setContentsMargins(16, 16, 16, 16)
@@ -2161,119 +2504,106 @@ class MainWindow(QMainWindow):
         row.addWidget(self.check_updates_button)
         row.addWidget(self.install_update_button)
         updates_form.addLayout(row)
-        updates_form.addWidget(self._label("GitHub hosts", size=14, bold=True))
-        updates_form.addWidget(self._label("Правила для доступа к GitHub API и release assets.", size=11, soft=True))
-        github_hosts_row = QHBoxLayout()
-        self.copy_github_hosts_button = self._button("Копировать", soft=True)
-        self.apply_github_hosts_button = self._button("Применить")
-        self.copy_github_hosts_button.setToolTip("Копирует hosts-записи для доступа к GitHub API и assets.")
-        self.apply_github_hosts_button.setToolTip("Добавляет managed-блок GitHub в системный hosts. Нужны права администратора.")
-        self.copy_github_hosts_button.clicked.connect(self.copy_github_hosts_block)
-        self.apply_github_hosts_button.clicked.connect(self.apply_github_hosts_block)
-        github_hosts_row.addWidget(self.copy_github_hosts_button)
-        github_hosts_row.addWidget(self.apply_github_hosts_button)
-        updates_form.addLayout(github_hosts_row)
-        self.github_hosts_status = self._label("", size=10, soft=True)
-        updates_form.addWidget(self.github_hosts_status)
-        updates_form.addWidget(self._label("Telegram Web hosts", size=14, bold=True))
-        updates_form.addWidget(self._label("Правила для работы Telegram в браузере.", size=11, soft=True))
-        telegram_hosts_row = QHBoxLayout()
-        self.copy_hosts_button = self._button("Копировать", soft=True)
-        self.apply_hosts_button = self._button("Применить")
-        self.copy_hosts_button.clicked.connect(self.copy_hosts_block)
-        self.apply_hosts_button.clicked.connect(self.apply_hosts_block)
-        telegram_hosts_row.addWidget(self.copy_hosts_button)
-        telegram_hosts_row.addWidget(self.apply_hosts_button)
-        updates_form.addLayout(telegram_hosts_row)
-        self.telegram_hosts_status = self._label("", size=10, soft=True)
-        updates_form.addWidget(self.telegram_hosts_status)
+        self.service_controls = {}
+        if sys.platform == "win32":
+            check = self._button("Проверить доступ к сервисам")
+            check.clicked.connect(self._check_services)
+            updates_form.addWidget(check)
+            for name in mtproxy_hosts.TARGETS:
+                updates_form.addWidget(self._label(name, bold=True))
+                status = self._label("Ожидание проверки", size=11, soft=True)
+                button = self._button("Предложить записи hosts", soft=True)
+                button.hide()
+                button.clicked.connect(lambda _, group=name: self._offer_hosts(group))
+                updates_form.addWidget(status)
+                updates_form.addWidget(button)
+                self.service_controls[name] = (status, button, ())
         layout.addWidget(updates)
         layout.addStretch(1)
         return page
 
     def _settings_routing(self) -> QWidget:
-        page, layout = self._page()
-        card = self._card()
-        form = QVBoxLayout(card)
-        form.setContentsMargins(16, 16, 16, 16)
-        form.setSpacing(10)
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(self._label("Режим приложения", size=16, bold=True), 1)
-        mode_help = self._button("?", soft=True)
-        mode_help.setFixedWidth(42)
-        mode_help.clicked.connect(
-            lambda: self.show_info(
-                "Режим приложения",
-                "Подбор прокси: текущий MTProto режим.\n\n"
-                "sing-box: VPN-подписки через локальный SOCKS для Telegram.\n\n"
-                "Локальный прокси: локальный TG WebSocket MTProto proxy.",
-            )
-        )
-        mode_row.addWidget(mode_help)
-        form.addLayout(mode_row)
-        self.routing_mode_combo = self._combo([MODE_LABELS[key] for key in ("mtproxy_picker", "xray_core", "tg_ws_proxy")])
-        self.routing_mode_combo.currentTextChanged.connect(self.change_active_mode)
-        form.addWidget(self.routing_mode_combo)
-        form.addWidget(self._label("Локальный frontend", size=16, bold=True))
-        form.addWidget(self._label("Адрес локального proxy, к которому подключается Telegram.", size=11, soft=True))
+        page, layout = self._settings_page()
         self.local_host = QLineEdit()
         self.local_port = self._spin(1, 65535)
         self.local_secret = QLineEdit()
-        form.addLayout(self._form_row("Host", self.local_host))
-        form.addLayout(self._form_row("Port", self.local_port))
         self.local_secret.hide()
-        strategy_row = QHBoxLayout()
-        strategy_row.addWidget(self._label("Стратегия выбора upstream", size=16, bold=True), 1)
-        help_btn = self._button("?", soft=True)
-        help_btn.setFixedWidth(42)
-        help_btn.clicked.connect(lambda: self.show_info("Стратегии Balancer", BALANCER_HELP))
-        strategy_row.addWidget(help_btn)
-        form.addLayout(strategy_row)
+        layout.addWidget(self._settings_section("ЛОКАЛЬНЫЙ АДРЕС"))
+        frontend = self._settings_group([
+            self._settings_kv_row("Host", self.local_host, wide=True),
+            self._settings_kv_row("Port", self.local_port),
+        ])
+        frontend.layout().addWidget(self._settings_note("Адрес локального proxy, к которому подключается Telegram."))
+        layout.addWidget(frontend)
         self.strategy_combo = self._combo([BALANCER_LABELS[key] for key in sorted(BALANCER_STRATEGIES)])
-        form.addWidget(self.strategy_combo)
-        layout.addWidget(card)
+        help_btn = self._button("?", soft=True)
+        help_btn.setFixedSize(28, 28)
+        help_btn.clicked.connect(lambda: self.show_info("Стратегии Balancer", BALANCER_HELP))
+        layout.addWidget(self._settings_section("ВЫБОР СЕРВЕРА"))
+        layout.addWidget(self._settings_group([
+            self._settings_kv_row("Стратегия", self.strategy_combo, wide=True),
+            self._settings_action_row("Справка по стратегиям", help_btn),
+        ]))
         layout.addStretch(1)
         return page
 
     def _settings_xray(self) -> QWidget:
-        page, layout = self._page()
-        card = self._card()
+        page, layout = self._settings_page()
+        card = self._card("settingsGroup")
         form = QVBoxLayout(card)
-        form.setContentsMargins(16, 16, 16, 16)
+        form.setContentsMargins(12, 10, 12, 10)
         form.setSpacing(10)
         form.addWidget(self._label("sing-box", size=16, bold=True))
-        form.addWidget(self._label("Подписки", soft=True))
+        form.addWidget(self._label("Подписки · Home Check", soft=True))
         xray_editor, self.xray_subscription_list, self.xray_subscription_input = self._list_editor(
             placeholder="https://example.com/subscription",
             min_height=150,
         )
         form.addWidget(xray_editor)
+        export_row = QHBoxLayout()
+        self.xray_export_btn = self._button("Экспорт списка", soft=True)
+        self.xray_export_btn.setToolTip(
+            "Сохранить текущий список рабочих sing-box конфигов в файл-подписку (.txt). "
+            "Можно использовать как обычную подписку для клиентов."
+        )
+        self.xray_export_btn.clicked.connect(self._export_xray_subscription)
+        export_row.addWidget(self.xray_export_btn)
+        export_row.addStretch(1)
+        form.addLayout(export_row)
         self.xray_socks_host = QLineEdit()
         self.xray_socks_port = self._spin(1, 65535)
         self.xray_probe_workers = self._spin(1, 64)
         self.xray_probe_timeout = self._spin(2, 60)
         self.xray_max_servers = self._spin(1, 5000)
-        self.xray_subscription_list.setToolTip("Список URL подписок. Поддерживаются raw и base64 subscription bodies.")
+        self.xray_stress_limit = self._spin(0, 2000)
+        self.xray_subscription_list.setToolTip(
+            "Список URL подписок. Поддерживаются: plain-text, base64, "
+            "многоуровневый base64, v2ray/sing-box JSON и Clash YAML "
+            "(секция proxies:)."
+        )
         self.xray_socks_host.setToolTip("Локальный SOCKS host, который Telegram будет использовать для подключения.")
         self.xray_socks_port.setToolTip("Локальный SOCKS port для Telegram. Обычно 10808.")
-        self.xray_probe_workers.setToolTip("Сколько VPN-нод проверять параллельно.")
-        self.xray_probe_timeout.setToolTip("Таймаут проверки одной ноды в секундах.")
-        self.xray_max_servers.setToolTip("Максимум нод, которые берутся из подписок за один полный refresh.")
+        self.xray_probe_workers.setToolTip("Для проверки Telegram одновременно запускается до 8 туннелей. Полный стресс-тест использует указанный лимит.")
+        self.xray_probe_timeout.setToolTip("Таймаут проверки сервера в секундах.")
+        self.xray_max_servers.setToolTip("Максимальное количество серверов из подписок.")
+        self.xray_stress_limit.setToolTip("Лимит для дополнительных подписок. Home Check не требует автоматического стресс-теста.")
         self._enable_help_marker(
             self.xray_socks_host,
             self.xray_socks_port,
             self.xray_probe_workers,
             self.xray_probe_timeout,
             self.xray_max_servers,
+            self.xray_stress_limit,
         )
         for label, widget in [
             ("SOCKS host", self.xray_socks_host),
             ("SOCKS port", self.xray_socks_port),
-            ("Probe workers", self.xray_probe_workers),
-            ("Probe timeout, sec", self.xray_probe_timeout),
-            ("Max servers", self.xray_max_servers),
+            ("Потоки", self.xray_probe_workers),
+            ("Таймаут, с", self.xray_probe_timeout),
+            ("Серверов", self.xray_max_servers),
+            ("Полная проверка, нод", self.xray_stress_limit),
         ]:
-            form.addWidget(self._form_row_widget(label, widget))
+            form.addWidget(self._settings_kv_row(label, widget, wide=True))
         self.xray_binary_path = QLineEdit()
         self.sing_box_binary_path = QLineEdit()
         self.xray_binary_path.hide()
@@ -2283,24 +2613,28 @@ class MainWindow(QMainWindow):
         return page
 
     def _settings_tg_ws(self) -> QWidget:
-        page, layout = self._page()
-        card = self._card()
+        page, layout = self._settings_page()
+        card = self._card("settingsGroup")
         form = QVBoxLayout(card)
-        form.setContentsMargins(16, 16, 16, 16)
+        form.setContentsMargins(12, 10, 12, 10)
         form.setSpacing(10)
         form.addWidget(self._label("Локальный прокси", size=16, bold=True))
         self.tg_ws_host = QLineEdit()
         self.tg_ws_port = self._spin(1, 65535)
         self.tg_ws_secret = QLineEdit()
+        self.tg_ws_secret.setEchoMode(QLineEdit.Password)
         self.tg_ws_dc_ip = QPlainTextEdit()
         self.tg_ws_dc_ip.setMinimumHeight(76)
         self.tg_ws_buf_kb = self._spin(4, 8192)
         self.tg_ws_pool_size = self._spin(0, 64)
-        self.tg_ws_cfproxy_enabled = QCheckBox("Cloudflare fallback")
-        self.tg_ws_cfproxy_priority = QCheckBox("Cloudflare first")
+        self.tg_ws_cfproxy_enabled = ToggleSwitch("Резервный маршрут через Cloudflare")
+        self.tg_ws_cfproxy_priority = ToggleSwitch("Сначала пробовать Cloudflare")
+        self.tg_ws_cfproxy_worker_domain = QLineEdit()
         self.tg_ws_cfproxy_user_domain = QLineEdit()
         self.tg_ws_fake_tls_domain = QLineEdit()
-        self.tg_ws_proxy_protocol = QCheckBox("PROXY protocol v1")
+        self.tg_ws_cfproxy_h2_media = ToggleSwitch("HTTP/2 для медиа через CF")
+        self.tg_ws_disable_secure = ToggleSwitch("Без TLS для CF (небезопасно)")
+        self.tg_ws_proxy_protocol = ToggleSwitch("PROXY protocol v1")
         self.tg_ws_host.setToolTip("Локальный адрес прокси.")
         self.tg_ws_port.setToolTip("Локальный порт прокси.")
         self.tg_ws_secret.setToolTip("32 hex символа MTProto secret. Если неверно, будет нормализован.")
@@ -2309,6 +2643,7 @@ class MainWindow(QMainWindow):
         self.tg_ws_pool_size.setToolTip("Размер пула WebSocket подключений на DC.")
         self.tg_ws_cfproxy_enabled.setToolTip("Включает Cloudflare WebSocket fallback.")
         self.tg_ws_cfproxy_priority.setToolTip("Пробовать Cloudflare fallback перед прямым TCP.")
+        self.tg_ws_cfproxy_worker_domain.setToolTip("Домен своего Cloudflare Worker.")
         self.tg_ws_cfproxy_user_domain.setToolTip("Свой Cloudflare-proxied домен для fallback.")
         self.tg_ws_fake_tls_domain.setToolTip("Домен для Fake TLS ee-secret ссылки.")
         self.tg_ws_proxy_protocol.setToolTip("Принимать PROXY protocol v1 от nginx/haproxy.")
@@ -2316,6 +2651,7 @@ class MainWindow(QMainWindow):
             self.tg_ws_secret,
             self.tg_ws_buf_kb,
             self.tg_ws_pool_size,
+            self.tg_ws_cfproxy_worker_domain,
             self.tg_ws_cfproxy_user_domain,
             self.tg_ws_fake_tls_domain,
         )
@@ -2324,175 +2660,43 @@ class MainWindow(QMainWindow):
             ("Port", self.tg_ws_port),
             ("Secret", self.tg_ws_secret),
         ]:
-            form.addWidget(self._form_row_widget(label, widget))
+            form.addWidget(self._settings_kv_row(label, widget, wide=True))
         form.addWidget(self._label("DC -> IP", soft=True))
         form.addWidget(self.tg_ws_dc_ip)
         for label, widget in [
             ("Buffer, KB", self.tg_ws_buf_kb),
             ("WS pool size", self.tg_ws_pool_size),
         ]:
-            form.addWidget(self._form_row_widget(label, widget))
+            form.addWidget(self._settings_kv_row(label, widget, wide=True))
         form.addWidget(self.tg_ws_cfproxy_enabled)
         form.addWidget(self.tg_ws_cfproxy_priority)
-        form.addWidget(self._form_row_widget("User CF domain", self.tg_ws_cfproxy_user_domain))
+        form.addWidget(self._form_row_widget("Домен Worker", self.tg_ws_cfproxy_worker_domain))
+        form.addWidget(self._form_row_widget("Домен CF", self.tg_ws_cfproxy_user_domain))
         form.addWidget(self._form_row_widget("Fake TLS domain", self.tg_ws_fake_tls_domain))
+        form.addWidget(self.tg_ws_cfproxy_h2_media)
+        form.addWidget(self.tg_ws_disable_secure)
+        self.tg_ws_disable_secure.toggled.connect(self.tg_ws_cfproxy_h2_media.setDisabled)
+        for text, handler in (("Проверить CF", self.test_cfproxy_domains), ("Проверить Worker", self.test_cfworker_domains)):
+            test = self._button(text, soft=True)
+            test.clicked.connect(handler)
+            form.addWidget(test)
         form.addWidget(self.tg_ws_proxy_protocol)
         layout.addWidget(card)
         layout.addStretch(1)
         return page
 
-    def _settings_telegram(self) -> QWidget:
-        page, layout = self._page()
-        auth = self._card()
-        form = QVBoxLayout(auth)
-        form.setContentsMargins(16, 16, 16, 16)
-        form.setSpacing(10)
-        form.addWidget(self._label("Авторизация Telegram", size=16, bold=True))
-        form.addWidget(self._label("Нужна для Telegram-источников и отправки списка в Saved Messages.", size=11, soft=True))
-        self.telegram_api_id = QLineEdit()
-        self.telegram_api_id.setValidator(QIntValidator(1, 2_147_483_647, self.telegram_api_id))
-        self.telegram_api_id.setPlaceholderText("API ID")
-        self.telegram_api_hash = QLineEdit()
-        self.telegram_api_hash.setPlaceholderText("API Hash")
-        self.telegram_api_proxy = QLineEdit()
-        self.telegram_api_proxy.setPlaceholderText("tg://proxy?...")
-        self.telegram_phone = QLineEdit()
-        self.telegram_phone.setPlaceholderText("+79991234567")
-        self.telegram_code = QLineEdit()
-        self.telegram_code.setPlaceholderText("Код из Telegram")
-        self.telegram_password = QLineEdit()
-        self.telegram_password.setPlaceholderText("Пароль 2FA, если Telegram запросит")
-        self.telegram_password.setEchoMode(QLineEdit.Password)
-        self._telegram_password_visible = False
-
-        self.telegram_setup_panel = QWidget()
-        self.telegram_setup_panel.setObjectName("transparentPanel")
-        setup_layout = QVBoxLayout(self.telegram_setup_panel)
-        setup_layout.setContentsMargins(0, 0, 0, 0)
-        setup_layout.setSpacing(8)
-        for label, widget in [
-            ("API ID", self.telegram_api_id),
-            ("API Hash", self.telegram_api_hash),
-        ]:
-            setup_layout.addWidget(self._form_row_widget(label, widget))
-        setup_layout.addWidget(LinkButton("my.telegram.org/apps", "https://my.telegram.org/apps"))
-
-        setup_layout.addWidget(self._label("Вход по телефону", size=14, bold=True))
-        phone_row = QHBoxLayout()
-        phone_row.setSpacing(8)
-        phone_row.addWidget(self.telegram_phone, 1)
-        self.auth_code_button = self._button("Запросить код", accent=True)
-        self.auth_code_button.setFixedWidth(128)
-        self.auth_code_button.clicked.connect(self.request_auth_code)
-        phone_row.addWidget(self.auth_code_button)
-        setup_layout.addLayout(phone_row)
-
-        self.telegram_code_panel = QWidget()
-        self.telegram_code_panel.setObjectName("transparentPanel")
-        code_layout = QVBoxLayout(self.telegram_code_panel)
-        code_layout.setContentsMargins(0, 0, 0, 0)
-        code_layout.setSpacing(8)
-        code_layout.addWidget(self._label("Подтверждение входа", size=14, bold=True))
-        code_layout.addWidget(self._form_row_widget("Код", self.telegram_code))
-        password_row = QHBoxLayout()
-        password_row.setSpacing(8)
-        password_row.addWidget(self.telegram_password, 1)
-        self.telegram_password_toggle = self._button("Показать", soft=True)
-        self.telegram_password_toggle.setFixedWidth(92)
-        self.telegram_password_toggle.clicked.connect(self.toggle_telegram_password)
-        password_row.addWidget(self.telegram_password_toggle)
-        code_layout.addWidget(self._label("Пароль 2FA", soft=True))
-        code_layout.addLayout(password_row)
-        self.telegram_code_actions = QWidget()
-        self.telegram_code_actions.setObjectName("transparentPanel")
-        code_buttons = QHBoxLayout(self.telegram_code_actions)
-        code_buttons.setContentsMargins(0, 0, 0, 0)
-        self.auth_login_button = self._button("Войти", accent=True)
-        self.auth_login_button.clicked.connect(self.complete_auth)
-        code_buttons.addWidget(self.auth_login_button)
-        code_layout.addWidget(self.telegram_code_actions)
-        setup_layout.addWidget(self.telegram_code_panel)
-
-        self.telegram_api_proxy_enabled = QCheckBox("Прокси для авторизации")
-        self.telegram_api_proxy_enabled.toggled.connect(self._update_telegram_api_proxy_ui)
-        self.telegram_api_proxy_enabled.setToolTip("Использовать proxy для входа в Telegram и парса Telegram-источников.")
-        setup_layout.addWidget(self.telegram_api_proxy_enabled)
-        self.telegram_api_proxy_panel = QWidget()
-        self.telegram_api_proxy_panel.setObjectName("transparentPanel")
-        proxy_layout = QVBoxLayout(self.telegram_api_proxy_panel)
-        proxy_layout.setContentsMargins(0, 0, 0, 0)
-        proxy_layout.setSpacing(6)
-        proxy_layout.addWidget(self._form_row_widget("Прокси", self.telegram_api_proxy))
-        setup_layout.addWidget(self.telegram_api_proxy_panel)
-        form.addWidget(self.telegram_setup_panel)
-
-        self.auth_status = self._label("Статус авторизации не проверен", soft=True)
-        form.addWidget(self.auth_status)
-
-        self.telegram_alt_actions = QWidget()
-        self.telegram_alt_actions.setObjectName("transparentPanel")
-        alt_buttons = QGridLayout(self.telegram_alt_actions)
-        alt_buttons.setContentsMargins(0, 0, 0, 0)
-        self.auth_check_button = self._button("Проверить сессию", soft=True)
-        self.auth_check_button.clicked.connect(self.refresh_auth_status)
-        alt_buttons.addWidget(self.auth_check_button, 0, 0)
-        form.addWidget(self.telegram_alt_actions)
-
-        self.telegram_authorized_actions = QWidget()
-        self.telegram_authorized_actions.setObjectName("transparentPanel")
-        authorized_buttons = QHBoxLayout(self.telegram_authorized_actions)
-        authorized_buttons.setContentsMargins(0, 0, 0, 0)
-        self.auth_send_button = self._button("Отправить список в Saved", soft=True)
-        self.auth_logout_button = self._button("Выйти", danger=True)
-        self.auth_send_button.clicked.connect(self.send_proxy_list_to_saved)
-        self.auth_logout_button.clicked.connect(self.logout_auth)
-        authorized_buttons.addWidget(self.auth_send_button)
-        authorized_buttons.addWidget(self.auth_logout_button)
-        form.addWidget(self.telegram_authorized_actions)
-        layout.addWidget(auth)
-
-        sources = self._card()
-        src = QVBoxLayout(sources)
-        src.setContentsMargins(16, 16, 16, 16)
-        src.addWidget(self._label("Telegram-источники", size=16, bold=True))
-        src.addWidget(self._label("Каналы, из которых приложение берет proxy-ссылки.", size=11, soft=True))
-        self.telegram_sources_enabled = QCheckBox("Использовать Telegram-источники")
-        self.telegram_sources_enabled.toggled.connect(self._telegram_sources_toggled)
-        self.telegram_sources_enabled.setToolTip("Парсить ссылки proxy из указанных Telegram-каналов после входа.")
-        src.addWidget(self.telegram_sources_enabled)
-        self.telegram_sources_locked = self._label("Требуется авторизация Telegram.", soft=True)
-        src.addWidget(self.telegram_sources_locked)
-        self.telegram_source_checks: dict[str, QCheckBox] = {}
-        telegram_sources_editor, self.telegram_source_list, self.telegram_source_input = self._list_editor(
-            placeholder="https://t.me/channel",
-            min_height=130,
-        )
-        src.addWidget(telegram_sources_editor)
-        self.telegram_max_messages = self._spin(1, 5000)
-        self.telegram_max_proxies = self._spin(1, 5000)
-        self.telegram_source_list.setToolTip("Список Telegram-каналов или ссылок, из которых парсятся proxy.")
-        self.telegram_max_messages.setToolTip("Сколько последних сообщений читать из каждого Telegram-источника.")
-        self.telegram_max_proxies.setToolTip("Максимум proxy-ссылок из Telegram-источников.")
-        self._enable_help_marker(self.telegram_max_messages, self.telegram_max_proxies)
-        src.addLayout(self._form_row("Сообщений на источник", self.telegram_max_messages))
-        src.addLayout(self._form_row("Proxy из Telegram", self.telegram_max_proxies))
-        layout.addWidget(sources)
-        layout.addStretch(1)
-        self._update_telegram_api_proxy_ui()
-        self._update_telegram_auth_ui()
-        return page
-
     def _settings_sources(self) -> QWidget:
-        page, layout = self._page()
-        card = self._card()
+        page, layout = self._settings_page()
+        card = self._card("settingsGroup")
         form = QVBoxLayout(card)
-        form.setContentsMargins(16, 16, 16, 16)
+        form.setContentsMargins(12, 10, 12, 10)
         form.addWidget(self._label("Web-источники", size=16, bold=True))
         form.addWidget(self._label("Списки MTProto proxy, которые проверяются при обновлении.", size=11, soft=True))
         self.source_checks: dict[str, QCheckBox] = {}
         source_editor, self.source_list, self.source_input = self._list_editor(
             placeholder="https://example.com/proxy-list",
             min_height=170,
+            validate=self._validate_web_source_input,
         )
         form.addWidget(source_editor)
         layout.addWidget(card)
@@ -2503,22 +2707,19 @@ class MainWindow(QMainWindow):
         p.setSpacing(10)
         p.addWidget(self._label("Параметры проверки", size=16, bold=True))
         p.addWidget(self._label("Настройки сетевой проверки proxy.", size=11, soft=True))
-        self.deep_media_enabled = QCheckBox("Deep media check через Telegram API")
-        self.deep_media_enabled.setToolTip("Дополнительная проверка proxy через Telegram API/media path.")
-        deep_row = QHBoxLayout()
-        deep_row.addWidget(self.deep_media_enabled, 1)
-        deep_row.addWidget(self._help_marker(self.deep_media_enabled.toolTip()))
-        p.addLayout(deep_row)
-        self.rf_whitelist_check_enabled = QCheckBox("Whitelist check через Telegram API")
-        self.rf_whitelist_check_enabled.setToolTip(
-            "Строгая проверка MTProxy через Telegram API/media path: "
-            "провалившиеся proxy будут отклонены. Нужна авторизация Telegram."
+        # Дедупликация между запусками (dead-cache): недавно отклонённые
+        # proxy не проверяются повторно до истечения TTL.
+        self.dead_cache_enabled = ToggleSwitch("Кэш недоступных прокси")
+        self.dead_cache_enabled.setToolTip(
+            "Proxy, отклонённые при предыдущих обновлениях, пропускаются "
+            "при проверке, пока не истечёт TTL кэша. Экономит время: массив "
+            "не гоняется через сеть повторно. Отключите, чтобы проверять всё заново."
         )
-        whitelist_row = QHBoxLayout()
-        whitelist_row.addWidget(self.rf_whitelist_check_enabled, 1)
-        whitelist_row.addWidget(self._help_marker(self.rf_whitelist_check_enabled.toolTip()))
-        p.addLayout(whitelist_row)
-        self.advanced_probe_enabled = QCheckBox("Показать параметры проверки")
+        dead_cache_row = QHBoxLayout()
+        dead_cache_row.addWidget(self.dead_cache_enabled, 1)
+        dead_cache_row.addWidget(self._help_marker(self.dead_cache_enabled.toolTip()))
+        p.addLayout(dead_cache_row)
+        self.advanced_probe_enabled = ToggleSwitch("Показать параметры проверки")
         self.advanced_probe_enabled.toggled.connect(self._update_advanced_probe_ui)
         p.addWidget(self.advanced_probe_enabled)
         self.advanced_probe_panel = QWidget()
@@ -2531,21 +2732,72 @@ class MainWindow(QMainWindow):
         self.workers = self._spin(1, 200)
         self.max_latency = self._spin(50, 10000)
         self.live_probe_top_n = self._spin(1, 200)
+        self.dead_cache_ttl = self._spin(1, 168)
+        self.media_timeout = self._spin(2, 60)
+        self.media_min_kbps = self._spin(0, 4096)
         self.source_list.setToolTip("Web-источники, из которых собираются MTProto proxy. Источник mtproxytg mirrors проверяет зеркала mtproxytg2..10 и останавливается на первом рабочем.")
         self.duration.setToolTip("Длительность проверки proxy в секундах.")
         self.timeout.setToolTip("Таймаут сетевого подключения при проверке.")
-        self.workers.setToolTip("Количество параллельных проверок.")
+        self.workers.setToolTip("Количество параллельных проверок прокси. По умолчанию 32 (как в SubGenerator).")
         self.max_latency.setToolTip("Максимальная допустимая latency для accepted proxy.")
         self.live_probe_top_n.setToolTip("Сколько лучших proxy быстро перепроверять вручную.")
-        self._enable_help_marker(self.duration, self.timeout, self.workers, self.max_latency, self.live_probe_top_n)
+        self.dead_cache_ttl.setToolTip(
+            "Сколько часов отклонённый proxy держится в кэше мёртвых "
+            "и не проверяется повторно (по умолчанию 24 ч)."
+        )
+        self.media_timeout.setToolTip(
+            "Бюджет медиа-проверки в секундах: за это время прокси должен "
+            "скачать ~700 КБ языкового пакета через MTProto (без логина). "
+            "Не успел — считается медленным для загрузки медиа."
+        )
+        self.media_min_kbps.setToolTip(
+            "Минимальная скорость загрузки контента (КБ/с), при которой "
+            "прокси считается пригодным для медиа. По умолчанию 128 КБ/с."
+        )
+        self._enable_help_marker(self.duration, self.timeout, self.workers, self.max_latency, self.live_probe_top_n, self.dead_cache_ttl, self.media_timeout, self.media_min_kbps)
         for label, widget in [
             ("Длительность, сек", self.duration),
             ("Timeout, сек", self.timeout),
             ("Параллельность", self.workers),
             ("Макс. latency, ms", self.max_latency),
             ("Быстрая проверка top N", self.live_probe_top_n),
+            ("TTL кэша мёртвых, ч", self.dead_cache_ttl),
+            ("Бюджет медиа-проверки, сек", self.media_timeout),
+            ("Мин. скорость медиа, КБ/с", self.media_min_kbps),
         ]:
             advanced_layout.addWidget(self._form_row_widget(label, widget))
+        # Проверки через DC Telegram (система SubGenerator) и медиа-проверка.
+        self.dc_check_enabled = ToggleSwitch("Проверять дата-центры Telegram")
+        self.dc_check_enabled.setToolTip(
+            "Каждый прокси проверяется через дата-центры Telegram: tcp-ping "
+            "(req_pq_multi) до 5 DC + транспортный обмен req_pq -> resPQ. "
+            "Обязательно для ee/FakeTLS-прокси — их проверяет встроенный туннель "
+            "(telethon ee не поддерживает). Отключение сильно снижает качество отбора."
+        )
+        dc_row = QHBoxLayout()
+        dc_row.addWidget(self.dc_check_enabled, 1)
+        dc_row.addWidget(self._help_marker(self.dc_check_enabled.toolTip()))
+        advanced_layout.addLayout(dc_row)
+        self.media_check_enabled = ToggleSwitch("Проверять медиа (~700 КБ)")
+        self.media_check_enabled.setToolTip(
+            "Замер реальной скорости загрузки контента: прокси скачивает "
+            "языковой пакет Telegram через MTProto без логина. Прокси, не "
+            "успевающие за бюджет или медленнее порога, отбрасываются (slow_media)."
+        )
+        media_row = QHBoxLayout()
+        media_row.addWidget(self.media_check_enabled, 1)
+        media_row.addWidget(self._help_marker(self.media_check_enabled.toolTip()))
+        advanced_layout.addLayout(media_row)
+        self.socks5_probe_enabled = ToggleSwitch("Проверять SOCKS5 через Telegram")
+        self.socks5_probe_enabled.setToolTip(
+            "SOCKS5-ссылки (cyb-portal и другие) проверяются через DC Telegram "
+            "+ загрузка 4 МБ в api.telegram.org. В socks5_list.txt попадают "
+            "только рабочие, все найденные — в socks5_all_list.txt."
+        )
+        socks5_row = QHBoxLayout()
+        socks5_row.addWidget(self.socks5_probe_enabled, 1)
+        socks5_row.addWidget(self._help_marker(self.socks5_probe_enabled.toolTip()))
+        advanced_layout.addLayout(socks5_row)
         p.addWidget(self.advanced_probe_panel)
         layout.addWidget(probe)
         layout.addStretch(1)
@@ -2602,15 +2854,7 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(
             self._about_card(
-                "Telegram автора",
-                "Канал автора проекта.",
-                "Открыть Telegram автора",
-                "https://github.com/pengvench/MTProxyAutoSwitch",
-            )
-        )
-        layout.addWidget(
-            self._about_card(
-                "Репозиторий этого форка",
+                "Репозиторий MTProxy AutoSwitch",
                 "Исходный код, релизы и история изменений.",
                 "Открыть репозиторий",
                 "https://github.com/pengvench/MTProxyAutoSwitch",
@@ -2751,6 +2995,7 @@ class MainWindow(QMainWindow):
         add_text: str = "+",
         remove_text: str = "-",
         min_height: int = 130,
+        validate: Callable[[str], str | None] | None = None,
     ) -> tuple[QWidget, QListWidget, QLineEdit]:
         holder = QWidget()
         holder.setObjectName("transparentPanel")
@@ -2782,6 +3027,15 @@ class MainWindow(QMainWindow):
             value = input_field.text().strip()
             if not value:
                 return
+            if validate is not None:
+                error = validate(value)
+                if error:
+                    # Мягкая подсветка ошибки вместо модального окна: рамка
+                    # поля краснеет на полторы секунды, причина — в tooltip.
+                    input_field.setToolTip(error)
+                    input_field.setStyleSheet("border: 1px solid #e05252;")
+                    QTimer.singleShot(1500, lambda: (input_field.setStyleSheet(""), input_field.setToolTip(placeholder)))
+                    return
             values = self._list_values(list_widget)
             if value not in values:
                 self._append_list_value(list_widget, value)
@@ -2792,6 +3046,25 @@ class MainWindow(QMainWindow):
         input_field.returnPressed.connect(add_current)
         remove_button.clicked.connect(lambda: self._remove_selected_list_values(list_widget))
         return holder, list_widget, input_field
+
+    @staticmethod
+    def _validate_web_source_input(value: str) -> str | None:
+        """Запрещает добавлять страницы t.me/s/ в web-источники.
+
+        Веб-превью Telegram-каналов больше не парсятся (Telegram-источники
+        удалены полностью) — такие страницы лишь грузят интерфейс и сеть.
+        """
+        if is_telegram_web_preview_source(value):
+            return (
+                "Страницы t.me/s/ (веб-превью Telegram-каналов) больше не парсятся. "
+                "Добавьте обычный web-источник: сайт со списком прокси, "
+                "GitHub-raw ссылку или cyb-portal.com/mtproxy."
+            )
+        return None
+
+    def _update_advanced_probe_ui(self) -> None:
+        if hasattr(self, "advanced_probe_panel"):
+            self.advanced_probe_panel.setVisible(bool(self.advanced_probe_enabled.isChecked()))
 
     def _append_list_value(self, list_widget: QListWidget, value: str) -> None:
         item = QListWidgetItem(str(value))
@@ -2916,6 +3189,9 @@ class MainWindow(QMainWindow):
         menu.addAction(connect_action)
         self.tray_actions["connect"] = connect_action
 
+        menu.addAction("Настройки", lambda: self._navigate("home"))
+        menu.addAction("Открыть логи", lambda: self._navigate("logs"))
+        menu.addAction("Проверить обновления", lambda: (self._navigate("general"), self.check_updates()))
         modes_menu = QMenu("Режим", self)
         for mode in ("mtproxy_picker", "xray_core", "tg_ws_proxy"):
             mode_action = QAction(MODE_LABELS.get(mode, mode), self)
@@ -2984,7 +3260,8 @@ class MainWindow(QMainWindow):
             self.show_from_tray()
 
     def open_settings(self) -> None:
-        self._refresh_settings_from_config()
+        if self.stack.currentWidget() != self.settings_page:
+            self._refresh_settings_from_config()
         self._settings_ui_hydrated = True
         self.show_settings_page("home")
         self.stack.setCurrentWidget(self.settings_page)
@@ -2992,13 +3269,18 @@ class MainWindow(QMainWindow):
     def show_settings_page(self, key: str) -> None:
         widget = self.settings_pages.get(key, self.settings_home)
         self.settings_stack.setCurrentWidget(widget)
+        self.settings_back.setVisible(key != "home")
+        self._sync_nav_for_page(key)
+        self._sync_mode_page_marks()
+        self._refresh_settings_badges()
         titles = {
+            "telegram":"Telegram",
+            "mode":"Режим работы",
             "xray": "sing-box",
             "tgws": "Локальный прокси",
             "home": "Настройки",
             "general": "Общие",
             "routing": "Маршрутизация",
-            "telegram": "Telegram",
             "sources": "Источники",
             "pool": "Пул",
             "logs": "Логи",
@@ -3009,10 +3291,6 @@ class MainWindow(QMainWindow):
         self.settings_back.setToolTip("Назад")
         if key == "pool":
             self._refresh_pool_table()
-        elif key == "telegram":
-            self._sync_telegram_sources_checkbox_from_config()
-            self._update_telegram_auth_ui()
-            self.refresh_auth_status()
         elif key == "logs":
             self._flush_logs()
 
@@ -3020,7 +3298,7 @@ class MainWindow(QMainWindow):
         if self.settings_stack.currentWidget() is self.settings_home:
             self.stack.setCurrentWidget(self.main_page)
         else:
-            self.show_settings_page("home")
+            self.show_settings_page("mode" if self.settings_stack.currentWidget() in (self.settings_pages["xray"],self.settings_pages["tgws"]) else "home")
 
     def open_proxy_picker(self) -> None:
         self._refresh_proxy_page()
@@ -3074,241 +3352,49 @@ class MainWindow(QMainWindow):
         self.local_port.setValue(int(cfg.local_port))
         self.local_secret.setText(str(cfg.local_secret))
         self.strategy_combo.setCurrentText(BALANCER_LABELS.get(cfg.balancer_strategy, "Sticky session"))
-        api_id_text = self._digits_only(cfg.telegram_api_id)
-        self.telegram_api_id.setText(api_id_text if int(api_id_text or 0) > 0 else "")
-        self.telegram_api_hash.setText(str(cfg.telegram_api_hash or ""))
-        self.telegram_api_proxy_enabled.setChecked(bool(getattr(cfg, "telegram_api_proxy_enabled", False)))
-        self.telegram_api_proxy.setText(str(cfg.telegram_api_proxy_url or DEFAULT_TELEGRAM_API_PROXY_URL))
-        self.telegram_phone.setText(str(cfg.telegram_phone or ""))
-        self.telegram_sources_enabled.blockSignals(True)
-        self.telegram_sources_enabled.setChecked(bool(cfg.telegram_sources_enabled))
-        self.telegram_sources_enabled.blockSignals(False)
         self._set_list_values(self.source_list, [str(item) for item in (cfg.sources or [])])
-        self._set_list_values(self.telegram_source_list, [str(item) for item in (cfg.telegram_sources or [])])
-        self.telegram_max_messages.setValue(int(cfg.telegram_source_max_messages or 1))
-        self.telegram_max_proxies.setValue(int(cfg.telegram_source_max_proxies or 1))
         self.duration.setValue(int(round(float(cfg.duration or 35))))
         self.timeout.setValue(int(round(float(cfg.timeout or 8))))
-        self.workers.setValue(int(cfg.workers or 25))
+        self.workers.setValue(int(cfg.workers or 32))
         self.max_latency.setValue(int(round(float(cfg.max_latency_ms or 300))))
         self.live_probe_top_n.setValue(int(cfg.live_probe_top_n or 12))
-        self.deep_media_enabled.setChecked(bool(cfg.deep_media_enabled))
-        self.rf_whitelist_check_enabled.setChecked(bool(cfg.rf_whitelist_check_enabled))
+        self.dead_cache_enabled.setChecked(bool(getattr(cfg, "dead_cache_enabled", True)))
+        self.dead_cache_ttl.setValue(int(round(float(getattr(cfg, "dead_cache_ttl_hours", 24.0) or 24.0))))
+        self.dc_check_enabled.setChecked(bool(getattr(cfg, "dc_check_enabled", True)))
+        self.media_check_enabled.setChecked(bool(getattr(cfg, "media_check_enabled", True)))
+        self.media_timeout.setValue(int(round(float(getattr(cfg, "media_timeout", 10.0) or 10.0))))
+        self.media_min_kbps.setValue(int(round(float(getattr(cfg, "media_min_kbps", 128.0) or 128.0))))
+        self.socks5_probe_enabled.setChecked(bool(getattr(cfg, "socks5_probe_enabled", True)))
         self._set_list_values(self.xray_subscription_list, [str(item) for item in (cfg.xray_subscription_urls or [])])
         self.xray_socks_host.setText(str(cfg.xray_socks_host or "127.0.0.1"))
         self.xray_socks_port.setValue(int(cfg.xray_socks_port or 10808))
-        self.xray_probe_workers.setValue(int(cfg.xray_probe_workers or 4))
+        self.xray_probe_workers.setValue(int(cfg.xray_probe_workers or 32))
         self.xray_probe_timeout.setValue(int(round(float(cfg.xray_probe_timeout_sec or 8))))
-        self.xray_max_servers.setValue(int(cfg.xray_max_servers or 250))
+        self.xray_max_servers.setValue(int(cfg.xray_max_servers or 2000))
+        self.xray_stress_limit.setValue(int(getattr(cfg, "xray_stress_limit", 40) if getattr(cfg, "xray_stress_limit", 40) is not None else 40))
         self.xray_binary_path.setText(str(cfg.xray_binary_path or ""))
         self.sing_box_binary_path.setText(str(cfg.sing_box_binary_path or ""))
         self.tg_ws_host.setText(str(cfg.tg_ws_host or "127.0.0.1"))
         self.tg_ws_port.setValue(int(cfg.tg_ws_port or 1443))
-        self.tg_ws_secret.setText(str(cfg.tg_ws_secret or DEFAULT_LOCAL_SECRET))
+        self.tg_ws_secret.setText(str(cfg.tg_ws_secret))
         self.tg_ws_dc_ip.setPlainText("\n".join(str(item) for item in (cfg.tg_ws_dc_ip or [])))
         self.tg_ws_buf_kb.setValue(int(cfg.tg_ws_buf_kb or 256))
         self.tg_ws_pool_size.setValue(int(cfg.tg_ws_pool_size or 4))
         self.tg_ws_cfproxy_enabled.setChecked(bool(cfg.tg_ws_cfproxy_enabled))
         self.tg_ws_cfproxy_priority.setChecked(bool(cfg.tg_ws_cfproxy_priority))
+        self.tg_ws_cfproxy_worker_domain.setText(str(cfg.tg_ws_cfproxy_worker_domain or ""))
         self.tg_ws_cfproxy_user_domain.setText(str(cfg.tg_ws_cfproxy_user_domain or ""))
         self.tg_ws_fake_tls_domain.setText(str(cfg.tg_ws_fake_tls_domain or ""))
+        self.tg_ws_cfproxy_h2_media.setChecked(bool(cfg.tg_ws_cfproxy_h2_media))
+        self.tg_ws_disable_secure.setChecked(bool(cfg.tg_ws_disable_secure))
         self.tg_ws_proxy_protocol.setChecked(bool(cfg.tg_ws_proxy_protocol))
         self.advanced_probe_enabled.setChecked(False)
         self._update_advanced_probe_ui()
-        self._update_telegram_api_proxy_ui()
-        self._update_telegram_auth_ui()
-        self._update_hosts_buttons()
         self.apply_appearance(cfg.appearance)
         self._settings_refreshing = False
         self._reset_settings_baseline()
 
-    def _update_telegram_api_proxy_ui(self) -> None:
-        if hasattr(self, "telegram_api_proxy_panel"):
-            self.telegram_api_proxy_panel.setVisible(bool(self.telegram_api_proxy_enabled.isChecked()))
-
-    def _update_advanced_probe_ui(self) -> None:
-        if hasattr(self, "advanced_probe_panel"):
-            self.advanced_probe_panel.setVisible(bool(self.advanced_probe_enabled.isChecked()))
-
-    def _update_telegram_auth_ui(self) -> None:
-        if not hasattr(self, "telegram_sources_enabled"):
-            return
-        authorized = bool(self._telegram_authorized)
-        known = bool(self._telegram_auth_known)
-        busy = str(getattr(self, "_telegram_auth_busy", "") or "")
-        stage = self._telegram_auth_stage if not authorized else "authorized"
-        waiting_for_code = stage == "code"
-        resend_remaining = 0
-        if waiting_for_code and not authorized:
-            elapsed = time.monotonic() - float(getattr(self, "_telegram_code_requested_at", 0.0) or 0.0)
-            resend_timeout = int(
-                getattr(self, "_telegram_code_resend_timeout", TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS)
-                or TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS
-            )
-            resend_remaining = max(0, int(resend_timeout - elapsed + 0.999))
-
-        self.telegram_setup_panel.setVisible(not authorized)
-        self.telegram_code_panel.setVisible(waiting_for_code and not authorized)
-        self.telegram_alt_actions.setVisible(not authorized)
-        self.telegram_code_actions.setVisible(waiting_for_code and not authorized)
-        self.telegram_authorized_actions.setVisible(authorized)
-
-        self.telegram_sources_enabled.setEnabled(True)
-        self.telegram_sources_locked.setVisible(not authorized)
-        self.auth_code_button.setEnabled(not busy and resend_remaining <= 0)
-        self.auth_login_button.setEnabled(waiting_for_code and not busy)
-        self.auth_check_button.setEnabled(not busy)
-        self.auth_send_button.setEnabled(authorized and not busy)
-        self.auth_logout_button.setEnabled(authorized and not busy)
-        self.telegram_password_toggle.setEnabled(not busy)
-        self.telegram_api_id.setEnabled(not busy)
-        self.telegram_api_hash.setEnabled(not busy)
-        self.telegram_api_proxy_enabled.setEnabled(not busy)
-        self.telegram_api_proxy.setEnabled(not busy)
-        self.telegram_phone.setEnabled(not busy)
-        self.telegram_code.setEnabled(waiting_for_code and not busy)
-        self.telegram_password.setEnabled(waiting_for_code and not busy)
-        if busy == "request_code":
-            self.auth_code_button.setText("Запрашиваем...")
-        elif resend_remaining > 0:
-            self.auth_code_button.setText(f"Повтор через {resend_remaining}с")
-        else:
-            self.auth_code_button.setText("Запросить код" if not waiting_for_code else "Повторить код")
-        self.auth_login_button.setText("Входим..." if busy == "complete_auth" else "Войти")
-        self.auth_check_button.setText("Проверяем..." if busy == "auth_status" else "Проверить сессию")
-        self.auth_send_button.setText("Отправляем..." if busy == "send_saved" else "Отправить список в Saved")
-        self.auth_logout_button.setText("Выходим..." if busy == "logout_auth" else "Выйти")
-        if hasattr(self, "telegram_code_timer"):
-            if resend_remaining > 0 and not self.telegram_code_timer.isActive():
-                self.telegram_code_timer.start()
-            elif resend_remaining <= 0 and self.telegram_code_timer.isActive():
-                self.telegram_code_timer.stop()
-        self._update_telegram_sources_enabled()
-
-    def _set_telegram_auth_busy(self, action: str | None, status: str | None = None) -> None:
-        self._telegram_auth_busy = action
-        if status is not None:
-            self.auth_status.setText(status)
-        self._update_telegram_auth_ui()
-
-    def _telegram_auth_failed(self, error: str) -> None:
-        message = self._format_telegram_error(error)
-        if (
-            "Код подтверждения истек" in message
-            or "hash запроса кода" in message
-            or "активный запрос кода" in message
-        ):
-            self._telegram_code_requested_at = 0.0
-        self._set_telegram_auth_busy(None, f"Ошибка Telegram: {message}")
-        self.show_error("Telegram", message)
-
-    @staticmethod
-    def _format_telegram_error(error: str) -> str:
-        text = str(error or "").strip()
-        messages = {
-            "telegram_api_credentials_missing": "Укажите API ID и API Hash.",
-            "phone_code_hash_missing": "Сначала запросите код Telegram.",
-            "connect_timeout": "Не удалось подключиться к Telegram: истекло время ожидания. Проверьте интернет или прокси авторизации.",
-            "send_code_timeout": "Telegram не ответил на запрос кода. Проверьте подключение или попробуйте другой прокси авторизации.",
-            "resend_code_timeout": "Telegram не ответил на повторный запрос кода. Проверьте подключение или запросите новый код позже.",
-            "sign_in_timeout": "Telegram не ответил при проверке кода. Проверьте подключение или попробуйте еще раз.",
-            "password_sign_in_timeout": "Telegram не ответил при проверке пароля 2FA. Проверьте подключение или попробуйте еще раз.",
-            "auth_status_timeout": "Telegram не ответил на проверку сессии. Проверьте подключение или прокси авторизации.",
-            "logout_timeout": "Telegram не ответил на запрос выхода. Проверьте подключение.",
-            "send_empty_timeout": "Telegram не ответил при отправке сообщения в Saved.",
-            "send_chunk_timeout": "Telegram не ответил при отправке списка в Saved.",
-        }
-        return messages.get(text, text or "Неизвестная ошибка")
-
-    @staticmethod
-    def _telegram_code_delivery_text(payload: dict[str, object]) -> str:
-        if payload.get("already_authorized"):
-            display = str(payload.get("display") or payload.get("phone") or "Telegram")
-            return f"Сессия уже авторизована: {display}."
-        delivery_type = str(payload.get("type") or "")
-        next_type = str(payload.get("next_type") or "")
-        timeout = int(payload.get("timeout") or 0)
-        length = int(payload.get("length") or 0)
-        suffix = f" Код из {length} цифр." if length > 0 else ""
-        if next_type:
-            suffix += f" Следующий способ: {next_type}."
-        if timeout > 0:
-            suffix += f" Повтор можно запросить примерно через {timeout} сек."
-        messages = {
-            "SentCodeTypeApp": "Код отправлен в приложение Telegram на другом устройстве. Проверьте чат Telegram или системное уведомление.",
-            "SentCodeTypeSms": "Код отправлен по SMS.",
-            "SentCodeTypeSmsWord": "Код отправлен по SMS словом.",
-            "SentCodeTypeSmsPhrase": "Код отправлен по SMS фразой.",
-            "SentCodeTypeCall": "Telegram отправит код звонком.",
-            "SentCodeTypeFlashCall": "Telegram отправит код flash-call.",
-            "SentCodeTypeMissedCall": "Telegram отправит код через пропущенный звонок.",
-            "SentCodeTypeEmailCode": "Код отправлен на email, привязанный к аккаунту Telegram.",
-            "SentCodeTypeFirebaseSms": "Код отправлен через SMS/системную службу Android.",
-            "SentCodeTypeFragmentSms": "Код отправлен через Fragment SMS.",
-        }
-        return messages.get(delivery_type, "Код запрошен у Telegram. Проверьте доступные способы доставки.") + suffix
-
-    def _sync_telegram_sources_checkbox_from_config(self) -> None:
-        if not hasattr(self, "telegram_sources_enabled"):
-            return
-        enabled = bool(self.runtime.config.telegram_sources_enabled)
-        if self.telegram_sources_enabled.isChecked() == enabled:
-            return
-        self.telegram_sources_enabled.blockSignals(True)
-        self.telegram_sources_enabled.setChecked(enabled)
-        self.telegram_sources_enabled.blockSignals(False)
-
-    def _telegram_sources_preference_enabled(self) -> bool:
-        if getattr(self, "_settings_ui_hydrated", False) and hasattr(self, "telegram_sources_enabled"):
-            return bool(self.telegram_sources_enabled.isChecked())
-        return bool(self.runtime.config.telegram_sources_enabled)
-
-    def _persist_telegram_sources_preference(self) -> None:
-        if self._settings_refreshing:
-            return
-        enabled = self._telegram_sources_preference_enabled()
-        self.runtime.set_telegram_sources_enabled(enabled)
-        if getattr(self, "_settings_ui_hydrated", False):
-            self._reset_settings_baseline()
-
-    def _telegram_sources_toggled(self, checked: bool) -> None:
-        if self._settings_refreshing:
-            return
-        if checked and not self._telegram_authorized:
-            self.show_warning(
-                "Telegram-источники",
-                "Сначала войдите в Telegram.",
-            )
-            self.telegram_sources_enabled.blockSignals(True)
-            self.telegram_sources_enabled.setChecked(False)
-            self.telegram_sources_enabled.blockSignals(False)
-            self._update_telegram_sources_enabled()
-            return
-        self._update_telegram_sources_enabled()
-        self._persist_telegram_sources_preference()
-
-    def _update_telegram_sources_enabled(self) -> None:
-        if not hasattr(self, "telegram_sources_enabled"):
-            return
-        enabled = bool(self._telegram_authorized and self.telegram_sources_enabled.isChecked())
-        if hasattr(self, "telegram_source_list"):
-            self.telegram_source_list.setEnabled(True)
-        if hasattr(self, "telegram_source_input"):
-            self.telegram_source_input.setEnabled(enabled)
-        for widget in (self.telegram_max_messages, self.telegram_max_proxies):
-            widget.setEnabled(enabled)
-
     def _collect_config(self) -> AppConfig:
-        api_id_text = self._digits_only(self.telegram_api_id.text())
-        if api_id_text != self.telegram_api_id.text():
-            self.telegram_api_id.blockSignals(True)
-            self.telegram_api_id.setText(api_id_text)
-            self.telegram_api_id.blockSignals(False)
-        api_hash_text = "".join(self.telegram_api_hash.text().split())
-        if api_hash_text != self.telegram_api_hash.text():
-            self.telegram_api_hash.blockSignals(True)
-            self.telegram_api_hash.setText(api_hash_text)
-            self.telegram_api_hash.blockSignals(False)
         payload = asdict(self.runtime.config)
         payload.update(
             {
@@ -3321,26 +3407,21 @@ class MainWindow(QMainWindow):
                 "close_behavior": CLOSE_BY_LABEL.get(self.close_combo.currentText(), "ask"),
                 "local_host": self.local_host.text().strip() or "127.0.0.1",
                 "local_port": int(self.local_port.value()),
-                "local_secret": self.local_secret.text().strip() or DEFAULT_LOCAL_SECRET,
+                "local_secret": self.local_secret.text().strip() or self.runtime.config.local_secret,
                 "balancer_strategy": BALANCER_BY_LABEL.get(self.strategy_combo.currentText(), "sticky_session"),
-                "telegram_api_id": int(api_id_text or 0),
-                "telegram_api_hash": api_hash_text,
-                "telegram_api_proxy_enabled": bool(self.telegram_api_proxy_enabled.isChecked()),
-                "telegram_api_proxy_url": self.telegram_api_proxy.text().strip() or DEFAULT_TELEGRAM_API_PROXY_URL,
-                "telegram_phone": normalize_telegram_phone(self.telegram_phone.text().strip()) or self.telegram_phone.text().strip(),
-                "telegram_sources_enabled": self._telegram_sources_preference_enabled(),
-                "thread_source_enabled": self._telegram_sources_preference_enabled(),
-                "telegram_sources": self._list_values(self.telegram_source_list),
                 "sources": self._list_values(self.source_list),
-                "telegram_source_max_messages": int(self.telegram_max_messages.value()),
-                "telegram_source_max_proxies": int(self.telegram_max_proxies.value()),
                 "duration": float(self.duration.value()),
                 "timeout": float(self.timeout.value()),
                 "workers": int(self.workers.value()),
                 "max_latency_ms": float(self.max_latency.value()),
                 "live_probe_top_n": int(self.live_probe_top_n.value()),
-                "deep_media_enabled": bool(self.deep_media_enabled.isChecked()),
-                "rf_whitelist_check_enabled": bool(self.rf_whitelist_check_enabled.isChecked()),
+                "dead_cache_enabled": bool(self.dead_cache_enabled.isChecked()),
+                "dead_cache_ttl_hours": float(self.dead_cache_ttl.value()),
+                "dc_check_enabled": bool(self.dc_check_enabled.isChecked()),
+                "media_check_enabled": bool(self.media_check_enabled.isChecked()),
+                "media_timeout": float(self.media_timeout.value()),
+                "media_min_kbps": float(self.media_min_kbps.value()),
+                "socks5_probe_enabled": bool(self.socks5_probe_enabled.isChecked()),
                 "xray_subscription_urls": [
                     value.strip()
                     for value in self._list_values(self.xray_subscription_list)
@@ -3351,11 +3432,12 @@ class MainWindow(QMainWindow):
                 "xray_probe_workers": int(self.xray_probe_workers.value()),
                 "xray_probe_timeout_sec": float(self.xray_probe_timeout.value()),
                 "xray_max_servers": int(self.xray_max_servers.value()),
+                "xray_stress_limit": int(self.xray_stress_limit.value()),
                 "xray_binary_path": "",
                 "sing_box_binary_path": "",
                 "tg_ws_host": self.tg_ws_host.text().strip() or "127.0.0.1",
                 "tg_ws_port": int(self.tg_ws_port.value()),
-                "tg_ws_secret": self.tg_ws_secret.text().strip() or DEFAULT_LOCAL_SECRET,
+                "tg_ws_secret": self.tg_ws_secret.text().strip() or self.runtime.config.tg_ws_secret,
                 "tg_ws_dc_ip": [
                     line.strip()
                     for line in self.tg_ws_dc_ip.toPlainText().splitlines()
@@ -3365,8 +3447,11 @@ class MainWindow(QMainWindow):
                 "tg_ws_pool_size": int(self.tg_ws_pool_size.value()),
                 "tg_ws_cfproxy_enabled": bool(self.tg_ws_cfproxy_enabled.isChecked()),
                 "tg_ws_cfproxy_priority": bool(self.tg_ws_cfproxy_priority.isChecked()),
+                "tg_ws_cfproxy_worker_domain": self.tg_ws_cfproxy_worker_domain.text().strip(),
                 "tg_ws_cfproxy_user_domain": self.tg_ws_cfproxy_user_domain.text().strip(),
                 "tg_ws_fake_tls_domain": self.tg_ws_fake_tls_domain.text().strip(),
+                "tg_ws_cfproxy_h2_media": self.tg_ws_cfproxy_h2_media.isChecked(),
+                "tg_ws_disable_secure": self.tg_ws_disable_secure.isChecked(),
                 "tg_ws_proxy_protocol": bool(self.tg_ws_proxy_protocol.isChecked()),
             }
         )
@@ -3385,7 +3470,8 @@ class MainWindow(QMainWindow):
             self.show_error("Настройки не сохранены", str(exc))
             return
         self.run_task(
-            "save_settings",
+            "telegram_collect",
+    "save_settings",
             lambda: self.runtime.apply_config(cfg),
             on_success=lambda _result: self._settings_saved(),
         )
@@ -3409,11 +3495,6 @@ class MainWindow(QMainWindow):
             self.show_error("Настройки не сохранены", str(exc))
             return False
 
-    def toggle_telegram_password(self) -> None:
-        self._telegram_password_visible = not bool(getattr(self, "_telegram_password_visible", False))
-        self.telegram_password.setEchoMode(QLineEdit.Normal if self._telegram_password_visible else QLineEdit.Password)
-        self.telegram_password_toggle.setText("Скрыть" if self._telegram_password_visible else "Показать")
-
     def run_task(
         self,
         name: str,
@@ -3422,6 +3503,8 @@ class MainWindow(QMainWindow):
         on_success: Callable[[Any], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
+        if self._quitting or self._runtime_shutdown_done:
+            return
         tracked = name in RUNTIME_BUSY_TASKS
         if tracked and name in self.busy_task_names:
             self.show_warning("Операция уже выполняется", "Дождитесь завершения текущего действия.")
@@ -3438,13 +3521,46 @@ class MainWindow(QMainWindow):
         def worker() -> None:
             try:
                 result = func()
-                self.bridge.task_done.emit(token, result)
+                if not self._quitting:
+                    self.bridge.task_done.emit(token, result)
             except Exception as exc:
-                self.bridge.task_failed.emit(token, str(exc))
+                if not self._quitting:
+                    self.bridge.task_failed.emit(token, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _export_xray_subscription(self) -> None:
+        default_name = f"mtproxy_export_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+        path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспорт текущего списка конфигов в подписку",
+            str(Path.home() / "Downloads" / default_name),
+            "Subscription (*.txt);;All files (*)",
+        )
+        if not path_str:
+            return
+        target = Path(path_str)
+        if target.suffix.lower() not in (".txt", ".sub", ".list"):
+            target = target.with_suffix(".txt")
+
+        def _do_export() -> int:
+            return self.runtime.export_xray_subscription(target)
+
+        self.run_task(
+            "xray_export",
+            _do_export,
+            on_success=lambda count: self.show_info(
+                "Экспорт выполнен",
+                f"Сохранено конфигов: {count}\nФайл: {target}",
+            )
+            if count
+            else self.show_warning("Экспорт", "Нет конфигов для экспорта"),
+            on_error=lambda msg: self.show_error("Ошибка экспорта", msg),
+        )
+
     def _on_task_done(self, token: str, result: object) -> None:
+        if self._quitting:
+            return
         task_name = token.split(":", 1)[0]
         tracked = task_name in self.busy_task_names
         self.busy_task_names.discard(task_name)
@@ -3458,6 +3574,8 @@ class MainWindow(QMainWindow):
         self._refresh_snapshot()
 
     def _on_task_failed(self, token: str, error: str) -> None:
+        if self._quitting:
+            return
         task_name = token.split(":", 1)[0]
         tracked = task_name in self.busy_task_names
         self.busy_task_names.discard(task_name)
@@ -3473,7 +3591,7 @@ class MainWindow(QMainWindow):
         self._refresh_snapshot()
 
     def _runtime_busy(self) -> bool:
-        return bool(self.refresh_in_progress or self.busy_task_names)
+        return bool(self.refresh_in_progress or self.busy_task_names or self._update_prep_running)
 
     def _warn_runtime_busy(self) -> bool:
         if not self._runtime_busy():
@@ -3494,7 +3612,7 @@ class MainWindow(QMainWindow):
             "proxy_delete_button",
             "proxy_stress_button",
             "profile_card",
-            "delay_card",
+            "choose_proxy_button",
         ):
             widget = getattr(self, widget_name, None)
             if widget is not None:
@@ -3583,12 +3701,15 @@ class MainWindow(QMainWindow):
         def worker() -> None:
             try:
                 self.runtime.refresh_active_mode(cancel_event=self.refresh_cancel_event, manual=manual, fast=fast)
-                self.bridge.task_done.emit("refresh", True)
+                if not self._quitting:
+                    self.bridge.task_done.emit("refresh", True)
             except Exception as exc:
-                self.bridge.task_failed.emit("refresh", str(exc))
+                if not self._quitting:
+                    self.bridge.task_failed.emit("refresh", str(exc))
 
         self.task_callbacks["refresh"] = (lambda _result: self._refresh_finished(True), lambda error: self._refresh_failed(error))
-        threading.Thread(target=worker, daemon=True).start()
+        self._refresh_thread = threading.Thread(target=worker, daemon=True, name="gui-refresh")
+        self._refresh_thread.start()
 
     def cancel_refresh(self) -> None:
         if self.refresh_in_progress:
@@ -3630,8 +3751,7 @@ class MainWindow(QMainWindow):
     def _auto_refresh_initial(self) -> None:
         snapshot = self.runtime.snapshot()
         if self.runtime.config.active_mode != "mtproxy_picker":
-            if not snapshot.get("local_running"):
-                self.restart_active_mode()
+            # AppRuntime already starts this mode asynchronously.
             return
         if int(snapshot.get("working_count") or 0) <= 0 and not self.refresh_in_progress:
             self.start_refresh(manual=False)
@@ -3658,9 +3778,13 @@ class MainWindow(QMainWindow):
     def _refresh_snapshot(self) -> None:
         snapshot = self.runtime.snapshot()
         self.last_snapshot = snapshot
-        rows = list(snapshot.get("pool_rows") or [])
-        running = bool(snapshot.get("local_running"))
         mode = str(snapshot.get("active_mode") or self.runtime.config.active_mode or "mtproxy_picker")
+        rows = list(snapshot.get("pool_rows") or [])
+        # Главный экран: счётчик «Рабочих» и лучший пинг считаем только по полностью
+        # проверенным рабочим (fully_checked), а не по всему пулу (working + rejected).
+        if mode == "xray_core":
+            rows = [row for row in rows if row.get("fully_checked")]
+        running = bool(snapshot.get("local_running"))
         if hasattr(self, "mode_combo"):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentText(MODE_LABELS.get(mode, MODE_LABELS["mtproxy_picker"]))
@@ -3670,59 +3794,67 @@ class MainWindow(QMainWindow):
             self.routing_mode_combo.setCurrentText(MODE_LABELS.get(mode, MODE_LABELS["mtproxy_picker"]))
             self.routing_mode_combo.blockSignals(False)
         self._local_running = running
-        mode_title = MODE_LABELS.get(mode, mode)
-        if hasattr(self, "profile_title"):
-            self.profile_title.setText(mode_title)
-        if hasattr(self, "profile_subtitle"):
-            self.profile_subtitle.setText("Активен" if running else "Не запущен")
+        self.modes[mode].setChecked(True)
+        self.refresh_pool_action.setVisible(mode == "mtproxy_picker")
+        self.profile_subtitle.setText("●  Активен" if running else "○  Остановлен")
+        self.primary_button.setAccessibleName("Остановить" if running else "Запустить")
         self.primary_button.setProperty("started", "true" if running else "false")
         self.primary_button.set_state(running)
         self._apply_primary_style()
+        self._sync_mode_page_marks()
+        self._refresh_settings_badges()
         local_endpoint = str(snapshot.get("endpoint") or f"{self.runtime.config.local_host}:{self.runtime.config.local_port}")
-        self.primary_hint.setText(
-            f"Локальный адрес для Telegram: {local_endpoint}"
-            if running
-            else str(snapshot.get("status_text") or "Режим ожидает запуска.")
-        )
-        self.pool_value.setText(str(len(rows)))
+        self.local_address.setText(local_endpoint)
+        local = mode == "tg_ws_proxy"
+        self.pool_caption.setText("Связей" if local else "В пуле")
+        self.pool_value.setText(str(snapshot.get("connections_active", 0) if local else len(rows)))
+        self.choose_proxy_button.setVisible(not local)
+        self.active_card.setEnabled(not local and not self._runtime_busy())
+        manual = snapshot.get("manual_upstream_url")
+        target = manual or snapshot.get("best_proxy")
+        best_row = snapshot.get("active_node") or next((r for r in rows if target and r.get("url") == target), rows[0] if rows else {})
+        self.route_caption.setText("Локальный прокси" if local else ("Выбран вручную" if manual else "Автовыбор"))
+        title = "Telegram WebSocket" if local else (str(best_row.get("host") or "Выбор сервера") if rows or best_row else "Нет доступных серверов")
+        self._upstream = best_row.get("url") or manual or ""
+        self.active_proxy.setToolTip(title + (" · ПКМ для копирования ссылки" if self._upstream else ""))
+        self.active_proxy.setText(self.active_proxy.fontMetrics().elidedText(title, Qt.ElideMiddle, max(145, self.stack.width()-155)))
         if mode == "tg_ws_proxy":
             ping_ms = snapshot.get("ping_ms")
             self.ping_value.setText(_format_latency(ping_ms))
         else:
-            best_row = rows[0] if rows else {}
-            latency = best_row.get("latency_ms") or best_row.get("live_latency_ms") or best_row.get("base_latency_ms") or best_row.get("connect_latency_ms")
+            latency = best_row.get("live_latency_ms") or best_row.get("dc_latency_ms") or best_row.get("latency_ms") or best_row.get("base_latency_ms") or best_row.get("connect_latency_ms")
             latency_text = _format_latency(latency)
             self.ping_value.setText(latency_text)
 
-        if hasattr(self, "speed_title"):
-            self.speed_title.setText("Скорость")
-        if mode == "mtproxy_picker":
-            self._last_tgws_speed_sample = None
-            upload = best_row.get("live_media_upload_kbps")
-            download = best_row.get("live_media_download_kbps")
-            self.speed_value.setText(_format_rate_pair(upload, download))
-        elif mode == "xray_core":
-            self._last_tgws_speed_sample = None
-            self.speed_title.setText("Скорость")
-            download_kbps = snapshot.get("active_download_kbps")
-            self.speed_value.setText(_format_download_rate(download_kbps))
-        else:
-            if hasattr(self, "speed_title"):
-                self.speed_title.setText("Трафик")
+        upload = download = None
+        if local:
             now = time.monotonic()
-            up_bytes = int(snapshot.get("bytes_up") or 0)
-            down_bytes = int(snapshot.get("bytes_down") or 0)
+            sent = int(snapshot.get("bytes_up") or 0)
+            received = int(snapshot.get("bytes_down") or 0)
             previous = self._last_tgws_speed_sample
-            if previous is not None and now > previous[0]:
-                elapsed = max(0.001, now - previous[0])
-                up_kbps = max(0.0, (up_bytes - previous[1]) / elapsed / 1024.0)
-                down_kbps = max(0.0, (down_bytes - previous[2]) / elapsed / 1024.0)
-                self.speed_value.setText(_format_rate_pair(up_kbps, down_kbps))
+            if previous and now - previous[0] < 0.7:
+                return_rates = False
             else:
-                self.speed_value.setText("n/a")
-            self._last_tgws_speed_sample = (now, up_bytes, down_bytes)
-        active = snapshot.get("manual_upstream_url") or snapshot.get("best_proxy") or "Еще не выбран"
-        self.active_proxy.setText(_trim_middle(str(active), 72))
+                return_rates = True
+                if previous:
+                    seconds = now - previous[0]
+                    upload = (sent - previous[1]) / seconds / 1024
+                    download = (received - previous[2]) / seconds / 1024
+                self._last_tgws_speed_sample = (now, sent, received)
+        else:
+            self._last_tgws_speed_sample = None
+            return_rates = True
+            if mode == "xray_core":
+                download = snapshot.get("active_download_kbps") or best_row.get("download_kbps")
+                upload = best_row.get("upload_kbps")
+            else:
+                download = best_row.get("live_media_download_kbps")
+                upload = best_row.get("live_media_upload_kbps")
+        if return_rates:
+            self.speed_value.setText(_format_rate(download).replace("n/a", "—"))
+            self.upload_value.setText(_format_rate(upload).replace("n/a", "—"))
+        if self.ping_value.text() == "n/a":
+            self.ping_value.setText("—")
         if not self.refresh_in_progress and not self.busy_task_names and not snapshot.get("background_refreshing"):
             if mode == "xray_core":
                 reason_tail = _format_reason_counts(snapshot.get("reason_counts"))
@@ -3731,7 +3863,7 @@ class MainWindow(QMainWindow):
                 elif not snapshot.get("sing_box_binary_found", True):
                     reason_tail = "sing-box binary not found"
                 self.progress_text.setText(
-                    f"sing-box: {snapshot.get('working_count', 0)} рабочих из {len(rows)} найденных"
+                    f"sing-box: {snapshot.get('working_count', 0)} рабочих из {snapshot.get('ping_candidate_count', 0)} пропингованных"
                     if snapshot.get("last_refresh_finished_at")
                     else str(snapshot.get("status_text") or "Готов к обновлению подписок")
                 )
@@ -3752,36 +3884,14 @@ class MainWindow(QMainWindow):
                         pool_count=len(rows),
                         basic_working=int(refresh_stats.get("basic_working") or 0),
                         media_filtered=int(refresh_stats.get("media_filtered") or 0),
+                        dead_cache_skipped=int(refresh_stats.get("dead_cache_skipped") or 0),
                     )
                     if snapshot.get("last_refresh_finished_at")
-                    else "Готов к обновлению"
+                    else ("Локальный прокси запущен" if running else "Нажмите «Пуск», чтобы начать")
                 )
-        thread_status = str(snapshot.get("thread_status") or "disabled")
-        if thread_status == "disabled":
-            self.thread_text.setText("Telegram-источники выключены и ожидают следующего обновления")
-        else:
-            self.thread_text.setText(f"Загружено из Telegram-источников: {snapshot.get('thread_proxy_count', 0)}")
-        if mode == "xray_core":
-            reason_tail = _format_reason_counts(snapshot.get("reason_counts"))
-            suffix = f" Причины: {reason_tail}." if reason_tail and int(snapshot.get("working_count") or 0) <= 0 else ""
-            self.footer_info.setText(f"Найдено серверов: {len(rows)}. Рабочих: {snapshot.get('working_count', 0)}.{suffix}")
-        elif mode == "tg_ws_proxy":
-            self.footer_info.setText("Активен локальный TG WS frontend." if running else "TG WS frontend остановлен.")
-        else:
-            refresh_stats = dict(snapshot.get("last_refresh_stats") or {})
-            working = int(snapshot.get("working_count") or len(rows))
-            unique = int(snapshot.get("unique_count") or 0)
-            if snapshot.get("last_refresh_finished_at"):
-                if bool(refresh_stats.get("kept_previous")) and int(refresh_stats.get("fresh_working") or 0) <= 0 and len(rows) > 0:
-                    self.footer_info.setText(
-                        f"Проверено: {unique}. Новых рабочих: 0. В пуле: {len(rows)}."
-                    )
-                else:
-                    self.footer_info.setText(f"Проверено: {unique}. Рабочих в пуле: {working}.")
-            elif rows:
-                self.footer_info.setText(f"Загружен пул: {len(rows)} proxy. Можно запустить обновление.")
-            else:
-                self.footer_info.setText("Рабочий пул пока пуст.")
+        if not self._runtime_busy() and any(info[2] for info in self.service_controls.values()):
+            self.progress_text.setText("Есть предложения для hosts · Настройки → Общие")
+        self.progress_text.setToolTip(self.progress_text.text())
         self._refresh_proxy_page(only_if_visible=True)
         if hasattr(self, "pool_list") and self.stack.currentWidget() is self.settings_page and self.settings_stack.currentWidget() is self.settings_pages.get("pool"):
             self._refresh_pool_table()
@@ -3789,10 +3899,13 @@ class MainWindow(QMainWindow):
         self._refresh_tray_menu()
 
     def _handle_runtime_event(self, event_name: str, payload: object) -> None:
-        if not hasattr(self, "runtime"):
+        if not hasattr(self, "tray"):
             return
         payload = dict(payload or {})
         now = time.monotonic()
+        if event_name == "quick_probe_finished" and payload.get("preserved"):
+            self.show_warning("Пул сохранён", "Большинство прокси не ответили. Проверьте сеть и повторите проверку.")
+            return
         if event_name == "phase":
             self.progress.setVisible(True)
             self._last_progress_ui_at = now
@@ -3823,26 +3936,6 @@ class MainWindow(QMainWindow):
             self.progress.setVisible(True)
             self.progress.setValue(int(380 + (completed / total) * 480))
             self.progress_text.setText(f"Проверка прокси: {completed}/{total}")
-        elif event_name == "deep_media_started":
-            total = int(payload.get("total") or 0)
-            title = "Whitelist check" if payload.get("strict") else "Deep media check"
-            self.progress.setVisible(True)
-            self.progress.setValue(870)
-            self.progress_text.setText(f"{title}: 0/{total}")
-        elif event_name == "deep_media_progress":
-            total = max(1, int(payload.get("total") or 1))
-            index = max(0, int(payload.get("index") or 0))
-            title = "Whitelist check" if payload.get("strict") else "Deep media check"
-            self.progress.setVisible(True)
-            self.progress.setValue(int(870 + (index / total) * 100))
-            self.progress_text.setText(f"{title}: {index}/{total}")
-        elif event_name == "deep_media_finished":
-            total = int(payload.get("total") or 0)
-            rejected = int(payload.get("rejected") or 0)
-            title = "Whitelist check" if payload.get("strict") else "Deep media check"
-            self.progress.setVisible(True)
-            self.progress.setValue(970)
-            self.progress_text.setText(f"{title}: проверено {total}, отклонено {rejected}")
         elif event_name == "runtime_refresh_waiting":
             self.progress_text.setText("Ждем окончания пользовательской media-сессии Telegram")
         elif event_name == "runtime_refresh_complete":
@@ -3857,6 +3950,7 @@ class MainWindow(QMainWindow):
                     kept_previous=bool(payload_dict.get("kept_previous")),
                     basic_working=int(payload_dict.get("basic_working") or 0),
                     media_filtered=int(payload_dict.get("media_filtered") or 0),
+                    dead_cache_skipped=int(payload_dict.get("dead_cache_skipped") or 0),
                 )
             )
         elif event_name == "xray_probe_progress":
@@ -3867,7 +3961,15 @@ class MainWindow(QMainWindow):
             self._last_progress_ui_at = now
             self.progress.setVisible(True)
             self.progress.setValue(int(120 + (index / total) * 820))
-            self.progress_text.setText(f"sing-box: проверка серверов {index}/{total}")
+            phase = str(payload.get("phase") or "")
+            if phase == "tcp":
+                # TCP/UDP-ping предфильтр (система SubGenerator): быстрая
+                # проверка портов без поднятия core-процессов.
+                self.progress_text.setText(f"sing-box: TCP-проверка портов {index}/{total}")
+            elif phase == "stress":
+                self.progress_text.setText(f"sing-box: стресс-тест серверов {index}/{total}")
+            else:
+                self.progress_text.setText(f"sing-box: проверка серверов {index}/{total}")
             if now - self._last_proxy_page_refresh_at >= 2.0:
                 self._last_proxy_page_refresh_at = now
                 self._refresh_proxy_page(only_if_visible=True)
@@ -4002,14 +4104,49 @@ class MainWindow(QMainWindow):
                 f"Стресс-тест: стабильных {payload.get('stable', 0)}, отклонено {payload.get('rejected', 0)}{suffix}"
             )
             self._refresh_proxy_page(only_if_visible=True)
+        elif event_name == "xray_stress_started":
+            self.progress.setVisible(True)
+            self.progress.setValue(80)
+            self.progress_text.setText(f"Стресс-тест vless: 0/{payload.get('total', 0)}")
+        elif event_name == "xray_stress_progress":
+            total = max(1, int(payload.get("total") or 1))
+            index = max(0, int(payload.get("index") or 0))
+            node_title = payload.get("node") or ""
+            accepted = payload.get("accepted")
+            latency = payload.get("latency_ms")
+            speed = payload.get("download_kbps")
+            status = "OK" if accepted else "отклонён"
+            if latency is not None:
+                status = f"{status} (lat {latency} мс"
+                if speed is not None:
+                    status = f"{status}, {speed} КБ/с)"
+                else:
+                    status = f"{status})"
+            self.progress.setVisible(True)
+            self.progress.setValue(int(80 + (index / total) * 820))
+            self.progress_text.setText(f"Стресс-тест vless: {index}/{total} — {node_title}: {status}")
+        elif event_name == "xray_stress_finished":
+            self.progress.setVisible(True)
+            self.progress.setValue(1000)
+            media = int(payload.get("media_probed") or 0)
+            suffix = f", media-проверка {media}" if media else ""
+            self.progress_text.setText(
+                f"Стресс-тест vless: стабильных {payload.get('stable', 0)}, отклонено {payload.get('rejected', 0)}{suffix}"
+            )
+            self._refresh_proxy_page(only_if_visible=True)
         elif event_name == "xray_refresh_complete":
             self.progress.setVisible(True)
             total = int(payload.get("total") or 0)
             working = int(payload.get("working") or 0)
+            candidates = int(payload.get("candidates") or 0)
+            phase = str(payload.get("phase") or "")
             self.progress.setValue(1000)
-            text = f"sing-box: {working} рабочих из {total} найденных"
+            if phase == "ping":
+                text = f"sing-box: пропинговано {candidates} из {total}, стресс-тест..."
+            else:
+                text = f"sing-box: {working} рабочих из {candidates} пропингованных"
             reason_tail = _format_reason_counts(payload.get("reason_counts"))
-            if working <= 0 and reason_tail:
+            if working <= 0 and reason_tail and phase != "ping":
                 text = f"{text} ({reason_tail})"
             self.progress_text.setText(text)
             QTimer.singleShot(700, lambda: self.progress.setVisible(False) if not self.refresh_in_progress else None)
@@ -4019,7 +4156,8 @@ class MainWindow(QMainWindow):
         elif event_name == "local_server_state":
             self._refresh_snapshot()
     def _append_log(self, message: str) -> None:
-        line = str(message)
+        line = re.sub(r"(?i)\b[\w+.-]+://\S+", "[ссылка скрыта]", str(message))
+        line = re.sub(r"(?i)(secret|password|token|api_hash)[=:]\s*\S+", r"\1=***", line)
         self.log_lines.append(line)
         if len(self.log_lines) > 500:
             self.log_lines = self.log_lines[-500:]
@@ -4066,7 +4204,11 @@ class MainWindow(QMainWindow):
             self.proxy_strategy_combo.setCurrentText(label)
             self.proxy_strategy_combo.blockSignals(False)
             self.proxy_mode_text.setText(f"Режим: {'Ручной upstream' if manual else f'sing-box auto balance ({label})'}")
-            self.proxy_count_text.setText(f"Найдено серверов: {len(rows)}")
+            self.proxy_count_text.setText(
+                f"Найдено серверов: {snapshot.get('discovered_count', 0)} · "
+                f"Пропинговано: {snapshot.get('ping_candidate_count', 0)} · "
+                f"Рабочих: {snapshot.get('working_count', 0)}"
+            )
             active_node = dict(snapshot.get("active_node") or {})
             self.proxy_footer.setText(
                 f"Текущий upstream: {_trim_middle(str(snapshot.get('best_proxy') or ''), 72)}"
@@ -4083,13 +4225,25 @@ class MainWindow(QMainWindow):
                 on_click=lambda: self._apply_proxy_url(""),
             )
             self._add_card_item(self.proxy_list, auto_widget, "")
-            for index, row in enumerate(rows):
+            # В список попадают ТОЛЬКО полностью проверенные рабочие (fully_checked).
+            # Во время проверки, когда рабочих ещё нет, показываем пропингованных
+            # кандидатов, чтобы можно было вручную выбрать лучший пинг.
+            # Отклонённые конфиги в список никогда не попадают.
+            display_rows = [row for row in rows if row.get("fully_checked")]
+            if not display_rows:
+                display_rows = [row for row in rows if row.get("accepted") and not row.get("fully_checked")]
+            if manual and not any(str(row.get("url") or "") == manual for row in display_rows):
+                for row in rows:
+                    if str(row.get("url") or "") == manual:
+                        display_rows.append(row)
+                        break
+            for index, row in enumerate(display_rows):
                 url = str(row.get("url") or "")
                 host = f"{row.get('host')}:{row.get('port')}"
                 latency = _format_latency(row.get("latency_ms"))
                 api_latency = _format_latency(row.get("api_latency_ms"))
                 speed = _format_download_rate(row.get("download_kbps"))
-                tag = "Manual" if manual and url == manual else "Accepted" if row.get("accepted") else "Rejected"
+                tag = "Manual" if manual and url == manual else "Рабочий" if row.get("fully_checked") else "Пропингован"
                 subtitle = f"{tag} | {row.get('protocol') or 'node'} via {row.get('runtime') or 'core'} | {speed} | api {api_latency} | {row.get('reason') or 'ready'}"
                 widget = self._proxy_card_widget(
                     badge=str(index + 1),
@@ -4180,6 +4334,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "pool_list"):
             return
         rows = list(self.runtime.snapshot().get("pool_rows") or [])
+        # Страница «Пул» для xray_core показывает только полностью проверенных рабочих,
+        # иначе в список попадают и отклонённые конфиги (pool_rows = working + rejected).
+        if self.runtime.config.active_mode == "xray_core":
+            rows = [row for row in rows if row.get("fully_checked")]
         self.pool_list.clear()
         for index, row in enumerate(rows):
             host = f"{row.get('host')}:{row.get('port')}"
@@ -4188,8 +4346,17 @@ class MainWindow(QMainWindow):
             down = _format_rate(row.get("recent_media_download_kbps") or row.get("deep_media_download_kbps"))
             if self.runtime.config.active_mode == "xray_core":
                 subtitle = f"{row.get('protocol') or 'node'} · {row.get('runtime') or 'core'} · {_format_download_rate(row.get('download_kbps'))} · {row.get('reason') or 'ready'}"
+                if row.get("telegram_score") is not None:
+                    subtitle += f" · TG {row.get('telegram_score'):.0f}"
             else:
                 subtitle = f"{row.get('reason') or 'ready'} · ↑ {up} · ↓ {down}"
+                # telegram_score (DC-проверка + медиа, система SubGenerator):
+                # краткая индикация качества прокси в карточке.
+                tg_score = row.get("telegram_score")
+                if tg_score:
+                    subtitle += f" · TG {float(tg_score):.0f}"
+                if row.get("probe_media_kbps"):
+                    subtitle += f" · загрузка {_format_rate(row.get('probe_media_kbps'))}"
             widget = self._proxy_card_widget(
                 badge=str(index + 1),
                 title=_trim_middle(host, 34),
@@ -4201,6 +4368,9 @@ class MainWindow(QMainWindow):
 
     def copy_pool_to_clipboard(self) -> None:
         rows = list(self.runtime.snapshot().get("pool_rows") or [])
+        # В xray_core копируем только полностью проверенных рабочих.
+        if self.runtime.config.active_mode == "xray_core":
+            rows = [row for row in rows if row.get("fully_checked")]
         QApplication.clipboard().setText("\n".join(str(row.get("url") or "") for row in rows if row.get("url")))
 
     def sort_proxy_pool(self) -> None:
@@ -4211,7 +4381,7 @@ class MainWindow(QMainWindow):
             return
         if self.runtime.config.active_mode != "mtproxy_picker":
             return
-        self.run_task("mtproxy_sort", lambda: self.runtime.sort_mtproxy_pool(limit=self.runtime.config.live_probe_top_n))
+        self.run_task("mtproxy_sort", lambda: self.runtime.sort_mtproxy_pool())
 
     def import_proxy_clipboard(self) -> None:
         if self._warn_runtime_busy():
@@ -4228,7 +4398,8 @@ class MainWindow(QMainWindow):
             on_success=lambda result: self.show_info(
                 "Импорт",
                 f"Добавлено рабочих: {dict(result or {}).get('accepted', 0)}. "
-                f"Отклонено: {dict(result or {}).get('rejected', 0)}.",
+                f"Отклонено: {dict(result or {}).get('rejected', 0)}."
+                + (" Пул сохранён из-за массового сбоя." if result.get("preserved") else ""),
             ),
         )
 
@@ -4249,16 +4420,29 @@ class MainWindow(QMainWindow):
     def stress_test_proxies(self) -> None:
         if self._warn_runtime_busy():
             return
+        if self.runtime.config.active_mode == "xray_core":
+            self.run_task(
+                "stress_test",
+                lambda: self.runtime.stress_test_xray_pool(limit=24),
+                on_success=lambda result: self.show_info(
+                    "Стресс-тест",
+                    f"Стабильных: {dict(result or {}).get('stable', 0)}. "
+                    f"Отклонено: {dict(result or {}).get('rejected', 0)}. "
+                    + ("Пул сохранён из-за массового сбоя." if result.get("preserved") else ""),
+                ),
+            )
+            return
         if self.runtime.config.active_mode != "mtproxy_picker":
-            self.show_info("Стресс-тест", "Стресс-тест доступен только в режиме «Подбор прокси».")
+            self.show_info("Стресс-тест", "Стресс-тест доступен только в режимах «Подбор прокси» и «xray_core».")
             return
         self.run_task(
             "stress_test",
-            lambda: self.runtime.stress_test_mtproxy_pool(limit=24),
+            lambda: self.runtime.stress_test_mtproxy_pool(limit=self.runtime.pool.count()),
             on_success=lambda result: self.show_info(
                 "Стресс-тест",
                 f"Стабильных: {dict(result or {}).get('stable', 0)}. "
-                f"Отклонено: {dict(result or {}).get('rejected', 0)}.",
+                f"Отклонено: {dict(result or {}).get('rejected', 0)}."
+                + (" Пул сохранён из-за массового сбоя." if result.get("preserved") else ""),
             ),
         )
 
@@ -4268,7 +4452,7 @@ class MainWindow(QMainWindow):
         if self.runtime.config.active_mode != "mtproxy_picker":
             self.run_task("quick_sort_mode", lambda: self.runtime.quick_sort_active_mode(cancel_event=self.refresh_cancel_event))
             return
-        self.run_task("quick_probe", lambda: self.runtime.quick_probe_pool(limit=self.runtime.config.live_probe_top_n, reason="manual"))
+        self.run_task("quick_probe", lambda: self.runtime.quick_probe_pool(limit=self.runtime.pool.count(), reason="manual"))
 
     def copy_local_link(self) -> None:
         snapshot = self.runtime.snapshot()
@@ -4288,288 +4472,72 @@ class MainWindow(QMainWindow):
         webbrowser.open(url)
 
     def open_output_folder(self) -> None:
-        path = (self.runtime.install_dir / self.runtime.config.out_dir).resolve()
+        # Файлы списков и кеш проверок пишутся в state_root/out_dir
+        # (%APPDATA%\MTProxyAutoSwitch\list), а НЕ рядом с exe (install_dir/list).
+        # Иначе кнопка ведёт в пустую папку, где нет кеша проверок.
+        path = self.runtime._out_dir_path()
         path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    def _read_hosts_text(self) -> str:
-        try:
-            return HOSTS_PATH.read_text(encoding="utf-8", errors="ignore") if HOSTS_PATH.exists() else ""
-        except Exception:
-            return ""
+    def _check_services(self):
+        for name in self.service_controls:
+            self._service_job(name, lambda group=name: mtproxy_hosts.diagnose(group))
 
-    def _telegram_hosts_installed(self) -> bool:
-        return _managed_hosts_installed(
-            self._read_hosts_text(),
-            HOSTS_BLOCK_BEGIN,
-            HOSTS_BLOCK_END,
-            list(TELEGRAM_WEB_HOSTS_LINES),
-        )
-
-    def _github_hosts_installed(self) -> bool:
-        return _managed_hosts_installed(
-            self._read_hosts_text(),
-            GITHUB_HOSTS_BLOCK_BEGIN,
-            GITHUB_HOSTS_BLOCK_END,
-            list(GITHUB_HOSTS_LINES),
-        )
-
-    def _update_hosts_buttons(self) -> None:
-        if hasattr(self, "apply_github_hosts_button"):
-            installed = self._github_hosts_installed()
-            self.apply_github_hosts_button.setEnabled(not installed)
-            self.apply_github_hosts_button.setVisible(not installed)
-            self.apply_github_hosts_button.setText("Применить")
-            self.github_hosts_status.setText("Hosts уже применены" if installed else "")
-        if hasattr(self, "apply_hosts_button"):
-            installed = self._telegram_hosts_installed()
-            self.apply_hosts_button.setEnabled(not installed)
-            self.apply_hosts_button.setVisible(not installed)
-            self.apply_hosts_button.setText("Применить")
-            self.telegram_hosts_status.setText("Hosts уже применены" if installed else "")
-
-    def copy_hosts_block(self) -> None:
-        QApplication.clipboard().setText(_telegram_web_hosts_block())
-        self.show_info("Telegram Web", "Hosts-блок скопирован")
-
-    def copy_github_hosts_block(self) -> None:
-        QApplication.clipboard().setText(_github_hosts_block())
-        self.show_info("GitHub hosts", "Hosts-блок скопирован")
-
-    def apply_hosts_block(self) -> None:
-        try:
-            current = HOSTS_PATH.read_text(encoding="utf-8", errors="ignore") if HOSTS_PATH.exists() else ""
-            updated = _rewrite_managed_hosts(current, HOSTS_BLOCK_BEGIN, HOSTS_BLOCK_END, list(TELEGRAM_WEB_HOSTS_LINES))
-            if updated == current:
-                self._update_hosts_buttons()
-                self.show_info("Telegram Web", "Hosts уже актуальны")
-                return
-            HOSTS_PATH.write_text(updated, encoding="utf-8")
-            self._update_hosts_buttons()
-            self.show_info("Telegram Web", "Hosts-правила применены")
-        except PermissionError:
-            self.show_error("Telegram Web", "Нет доступа к hosts. Запустите приложение от имени администратора.")
-        except Exception as exc:
-            self.show_error("Telegram Web", str(exc))
-
-    def apply_github_hosts_block(self, *, silent: bool = False) -> bool:
-        try:
-            current = HOSTS_PATH.read_text(encoding="utf-8", errors="ignore") if HOSTS_PATH.exists() else ""
-            updated = _rewrite_managed_hosts(current, GITHUB_HOSTS_BLOCK_BEGIN, GITHUB_HOSTS_BLOCK_END, list(GITHUB_HOSTS_LINES))
-            if updated == current:
-                self._update_hosts_buttons()
-                if not silent:
-                    self.show_info("GitHub hosts", "Hosts уже актуальны")
-                return True
-            HOSTS_PATH.write_text(updated, encoding="utf-8")
-            self._update_hosts_buttons()
-            if not silent:
-                self.show_info("GitHub hosts", "Hosts-правила применены")
-            return True
-        except PermissionError:
-            if not silent:
-                self.show_error("GitHub hosts", "Нет доступа к hosts. Запустите приложение от имени администратора.")
-            return False
-        except Exception as exc:
-            if not silent:
-                self.show_error("GitHub hosts", str(exc))
-            return False
-
-    def remove_hosts_block(self) -> None:
-        try:
-            current = HOSTS_PATH.read_text(encoding="utf-8", errors="ignore")
-            HOSTS_PATH.write_text(_strip_hosts_block(current), encoding="utf-8")
-            self.show_info("Telegram Web", "Hosts-правила удалены")
-        except PermissionError:
-            self.show_error("Telegram Web", "Нет доступа к hosts. Запустите приложение от имени администратора.")
-        except Exception as exc:
-            self.show_error("Telegram Web", str(exc))
-
-    def remove_github_hosts_block(self) -> None:
-        try:
-            current = HOSTS_PATH.read_text(encoding="utf-8", errors="ignore")
-            HOSTS_PATH.write_text(_strip_github_hosts_block(current), encoding="utf-8")
-            self.show_info("GitHub hosts", "Hosts-правила удалены")
-        except PermissionError:
-            self.show_error("GitHub hosts", "Нет доступа к hosts. Запустите приложение от имени администратора.")
-        except Exception as exc:
-            self.show_error("GitHub hosts", str(exc))
-
-    def refresh_auth_status(self) -> None:
-        if getattr(self, "_telegram_auth_busy", None):
+    def _service_job(self, name, job):
+        status, button, _ = self.service_controls[name]
+        if status.text() == "Проверяем…":
             return
-        self._set_telegram_auth_busy("auth_status", "Проверяем авторизацию Telegram...")
+        status.setText("Проверяем…")
+        button.hide()
+        def done(result):
+            message, lines = result
+            self.service_controls[name] = (status, button, lines)
+            status.setText(message)
+            button.setVisible(bool(lines))
+            if lines and self.isVisible() and self.stack.currentWidget() == self.main_page:
+                self.progress_text.setText(f"{name} недоступен. Откройте Настройки → Общие для проверки hosts.")
+        self.run_task("check_" + name, job, on_success=done, on_error=lambda err: done((str(err), ())))
+
+    def _offer_hosts(self, name):
+        lines = self.service_controls[name][2]
+        if not lines:
+            return
+        self.show_confirm("Изменить hosts для " + name + "?",
+            "Будет создана резервная копия и добавлены только эти строки:\n" + "\n".join(lines)
+            + "\nWindows запросит права администратора.",
+            yes_text="Добавить", no_text="Отмена",
+            on_yes=lambda _: self._service_job(name, lambda: mtproxy_hosts.apply(name, lines)))
+
+    def test_cfproxy_domains(self) -> None:
+        domains = default_cfproxy_domains(self.tg_ws_cfproxy_user_domain.text())
+        secure = not bool(self.tg_ws_disable_secure.isChecked())
+        self.progress_text.setText("Проверяю CF-домены...")
+
+        def worker() -> dict:
+            return test_cfproxy_domains(domains[:8], secure=secure)
+
         self.run_task(
-            "auth_status",
-            self.runtime.run_auth_status,
-            on_success=lambda result: (self._set_telegram_auth_busy(None), self._auth_status_loaded(result)),
-            on_error=lambda error: (self._set_telegram_auth_busy(None), self._auth_status_failed(error)),
+            "cfproxy_test",
+            worker,
+            on_success=lambda result: self.show_info("Тест CF", format_connectivity_report("Cloudflare proxy", dict(result or {}))),
+            on_error=lambda error: self.show_error("Тест CF", error),
         )
 
-    def _auth_status_loaded(self, result: object) -> None:
-        payload = dict(result or {})
-        self._telegram_auth_known = True
-        if payload.get("authorized"):
-            self._telegram_authorized = True
-            self._telegram_auth_stage = "authorized"
-            display = payload.get("display") or payload.get("phone") or "Telegram"
-            self.auth_status.setText(f"Авторизовано: {display}")
-        elif payload.get("session_exists"):
-            self._telegram_authorized = False
-            self._telegram_auth_stage = "start"
-            if not payload.get("credentials_configured", True):
-                self.auth_status.setText("Сессия найдена. Укажите API ID и API Hash, чтобы проверить вход.")
-            else:
-                self.auth_status.setText("Сессия найдена, но Telegram ее не принял. Нужен повторный вход.")
-        else:
-            self._telegram_authorized = False
-            self._telegram_auth_stage = "start"
-            self.auth_status.setText("Telegram не авторизован")
-        self._sync_telegram_sources_checkbox_from_config()
-        self._update_telegram_auth_ui()
-
-    def _auth_status_failed(self, error: str) -> None:
-        self._telegram_auth_known = False
-        self._telegram_authorized = False
-        self.auth_status.setText(f"Ошибка проверки авторизации: {self._format_telegram_error(error)}")
-        self._sync_telegram_sources_checkbox_from_config()
-        self._update_telegram_auth_ui()
-
-    def _save_auth_config_inline(self) -> None:
-        cfg = self._collect_config()
-        set_autostart_enabled(bool(cfg.autostart_enabled))
-        self.runtime.apply_config(cfg)
-        self._reset_settings_baseline()
-
-    def _normalized_telegram_phone_input(self) -> str:
-        phone = normalize_telegram_phone(self.telegram_phone.text().strip())
-        if phone:
-            self.telegram_phone.setText(phone)
-        return phone
-
-    def request_auth_code(self) -> None:
-        if getattr(self, "_telegram_auth_busy", None):
+    def test_cfworker_domains(self) -> None:
+        domains = coerce_domain_list(self.tg_ws_cfproxy_worker_domain.text())
+        if not domains:
+            self.show_warning("Тест Worker", "Сначала укажите CF Worker domain.")
             return
-        try:
-            phone = self._normalized_telegram_phone_input()
-            if not phone:
-                raise RuntimeError("Введите телефон")
-            self._save_auth_config_inline()
-        except Exception as exc:
-            self.show_error("Telegram", str(exc))
-            return
-        resend_code = self._telegram_auth_stage == "code"
-        self._set_telegram_auth_busy("request_code", "Запрашиваем код Telegram...")
+        secure = not bool(self.tg_ws_disable_secure.isChecked())
+
+        def worker() -> dict:
+            return test_cfworker_domains(domains, secure=secure)
+
         self.run_task(
-            "request_code",
-            lambda: self.runtime.request_auth_code(phone, resend=resend_code),
-            on_success=lambda result: (self._set_telegram_auth_busy(None), self._auth_code_requested(result)),
-            on_error=self._telegram_auth_failed,
-        )
-
-    def _auth_code_requested(self, result: object) -> None:
-        payload = dict(result or {})
-        phone = str(payload.get("phone") or "")
-        if phone:
-            self.telegram_phone.setText(phone)
-        if payload.get("already_authorized"):
-            self._telegram_auth_known = True
-            self._telegram_authorized = True
-            self._telegram_auth_stage = "authorized"
-            delivery_text = self._telegram_code_delivery_text(payload)
-            self.auth_status.setText(delivery_text)
-            self._update_telegram_auth_ui()
-            self.show_info("Telegram", delivery_text)
-            return
-        self._telegram_code_requested_at = time.monotonic()
-        self._telegram_code_delivery_type = str(payload.get("type") or "")
-        self._telegram_code_resend_timeout = max(
-            1,
-            int(payload.get("timeout") or TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS),
-        )
-        self._telegram_auth_known = True
-        self._telegram_authorized = False
-        self._telegram_auth_stage = "code"
-        delivery_text = self._telegram_code_delivery_text(payload)
-        self.auth_status.setText(delivery_text)
-        self._update_telegram_auth_ui()
-        self.show_info("Telegram", delivery_text)
-
-    def complete_auth(self) -> None:
-        if getattr(self, "_telegram_auth_busy", None):
-            return
-        try:
-            phone = self._normalized_telegram_phone_input()
-            code = "".join(ch for ch in self.telegram_code.text().strip() if ch.isdigit())
-            if code:
-                self.telegram_code.setText(code)
-            if not phone or not code:
-                raise RuntimeError("Нужны телефон и код подтверждения")
-            self._save_auth_config_inline()
-        except Exception as exc:
-            self.show_error("Telegram", str(exc))
-            return
-        self._set_telegram_auth_busy("complete_auth", "Входим в Telegram...")
-        self.run_task(
-            "complete_auth",
-            lambda: self.runtime.complete_auth(phone, code, self.telegram_password.text()),
-            on_success=lambda result: (self._set_telegram_auth_busy(None), self._auth_completed(result)),
-            on_error=self._telegram_auth_failed,
-        )
-
-    def _auth_completed(self, result: object) -> None:
-        payload = dict(result or {})
-        if payload.get("password_required"):
-            self._telegram_auth_known = True
-            self._telegram_authorized = False
-            self._telegram_auth_stage = "code"
-            self.auth_status.setText("Telegram запросил пароль 2FA. Введите пароль и нажмите «Войти» еще раз.")
-            self._update_telegram_auth_ui()
-            return
-        self._telegram_auth_known = True
-        self._telegram_authorized = True
-        self._telegram_auth_stage = "authorized"
-        self._telegram_code_requested_at = 0.0
-        self._telegram_code_delivery_type = ""
-        self._telegram_code_resend_timeout = TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS
-        self._update_telegram_auth_ui()
-        self.refresh_auth_status()
-        self.show_info("Telegram", "Сессия авторизована")
-
-    def logout_auth(self) -> None:
-        if getattr(self, "_telegram_auth_busy", None):
-            return
-        self._set_telegram_auth_busy("logout_auth", "Выходим из Telegram...")
-        self.run_task(
-            "logout_auth",
-            self.runtime.logout_auth,
-            on_success=lambda result: (self._set_telegram_auth_busy(None), self._auth_logged_out(result)),
-            on_error=self._telegram_auth_failed,
-        )
-
-    def _auth_logged_out(self, _result: object) -> None:
-        self._telegram_auth_known = True
-        self._telegram_authorized = False
-        self._telegram_auth_stage = "start"
-        self._telegram_code_requested_at = 0.0
-        self._telegram_code_delivery_type = ""
-        self._telegram_code_resend_timeout = TELEGRAM_CODE_RESEND_COOLDOWN_SECONDS
-        self.auth_status.setText("Telegram не авторизован")
-        self._sync_telegram_sources_checkbox_from_config()
-        self._update_telegram_auth_ui()
-
-    def send_proxy_list_to_saved(self) -> None:
-        if getattr(self, "_telegram_auth_busy", None):
-            return
-        self._set_telegram_auth_busy("send_saved", "Отправляем список в Saved Messages...")
-        self.run_task(
-            "send_saved",
-            self.runtime.send_working_proxies_to_saved_messages,
-            on_success=lambda result: (
-                self._set_telegram_auth_busy(None),
-                self.show_info("Telegram", f"Отправлено: {dict(result or {}).get('sent', 0)}"),
-            ),
-            on_error=self._telegram_auth_failed,
+            "cfworker_test",
+            worker,
+            on_success=lambda result: self.show_info("Тест Worker", format_connectivity_report("Cloudflare Worker", dict(result or {}))),
+            on_error=lambda error: self.show_error("Тест Worker", error),
         )
 
     def check_updates_silent(self) -> None:
@@ -4580,7 +4548,6 @@ class MainWindow(QMainWindow):
         self.install_update_button.setVisible(False)
         self.install_update_button.setEnabled(False)
         self.update_status.setText("Проверяем обновления...")
-        self.apply_github_hosts_block(silent=True)
 
         def loaded(release: object) -> None:
             self.update_release = release
@@ -4610,10 +4577,28 @@ class MainWindow(QMainWindow):
         release = self.update_release
         if release is None:
             return
+        if self._update_prep_running:
+            self.show_warning("Обновление", "Обновление уже загружается, дождитесь завершения.")
+            return
 
         def prepared(result: object) -> None:
+            self._update_prep_running = False
+            self._update_busy_controls()
+
             def restart(_remember: bool = False) -> None:
-                launch_prepared_update(result)
+                # Режим обновления: закрываем приложение ДЛЯ установки —
+                # это не закрытие от пользователя, никаких предупреждений
+                # быть не должно, приложение обязано закрыться, иначе
+                # установщик не сможет заменить файлы.
+                self._enter_update_mode()
+                try:
+                    launch_prepared_update(result)
+                except Exception as exc:
+                    self._update_launch_pending = False
+                    with contextlib.suppress(Exception):
+                        self.update_status.setText("Не удалось запустить установку")
+                    self.show_error("Обновление", f"Не удалось запустить установку обновления: {exc}")
+                    return
                 self.quit_application(force=True)
 
             self.show_confirm(
@@ -4622,8 +4607,28 @@ class MainWindow(QMainWindow):
                 yes_text="Перезапустить",
                 no_text="Позже",
                 on_yes=restart,
+                on_no=lambda _remember: self.install_update_button.setEnabled(True),
             )
 
+        def failed(error: str) -> None:
+            self._update_prep_running = False
+            self._update_busy_controls()
+            self.install_update_button.setEnabled(True)
+            self.update_status.setText("Ошибка загрузки обновления")
+            hints = {
+                "release_is_current": "Уже установлена актуальная версия.",
+                "release_asset_missing": "В последнем релизе нет подходящих файлов для Windows.",
+                "release_tag_missing": "Не удалось определить версию последнего релиза.",
+                "update_install_not_supported": "Автообновление для этой системы не поддерживается.",
+            }
+            hint = hints.get(error.strip().lower(), "")
+            message = "Не удалось подготовить обновление."
+            message += f"\n\n{hint}" if hint else f"\n\n{error}"
+            self.show_error("Обновление", message)
+
+        self._update_prep_running = True
+        self.install_update_button.setEnabled(False)
+        self.update_status.setText("Загрузка обновления...")
         self.run_task(
             "prepare_update",
             lambda: prepare_update(
@@ -4632,32 +4637,50 @@ class MainWindow(QMainWindow):
                 current_version=APP_PUBLIC_VERSION,
             ),
             on_success=prepared,
+            on_error=failed,
         )
 
-    def _reset_main_navigation(self) -> None:
-        if hasattr(self, "stack") and hasattr(self, "main_page"):
-            self.stack.setCurrentWidget(self.main_page)
-        if hasattr(self, "settings_stack") and hasattr(self, "settings_home"):
-            self.show_settings_page("home")
+    def _enter_update_mode(self) -> None:
+        """Переводит приложение в режим обновления.
+
+        После этого closeEvent воспринимает закрытие как служебное (не от
+        пользователя), quit_application использует быстрый путь, а в трее
+        показывается пояснение, почему приложение закрывается.
+        """
+        self._update_launch_pending = True
+        with contextlib.suppress(Exception):
+            self.update_status.setText("Установка обновления...")
+        with contextlib.suppress(Exception):
+            self.progress_text.setText("Закрываю приложение для установки обновления...")
+        with contextlib.suppress(Exception):
+            self.install_update_button.setEnabled(False)
+        with contextlib.suppress(Exception):
+            if self.tray.isVisible():
+                self.tray.showMessage(
+                    APP_NAME,
+                    "Приложение закрывается для установки обновления",
+                    QSystemTrayIcon.Information,
+                    3000,
+                )
 
     def hide_to_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.show_warning("Трей недоступен", "Windows сейчас не отдает системный трей. Окно останется открытым, чтобы приложение не потерялось.")
             return
         self._ensure_tray_alive()
-        self._reset_main_navigation()
         self.hide()
         if self.tray.isVisible():
             self.tray.showMessage(APP_NAME, "Приложение продолжает работать в трее", QSystemTrayIcon.Information, 1800)
 
     def show_from_tray(self) -> None:
-        self._reset_main_navigation()
         self.showNormal()
         self.raise_()
         self.activateWindow()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        if self._quitting:
+        # Закрытие в режиме обновления — служебное, НЕ от пользователя:
+        # без предупреждений, без вопросов и без сворачивания в трей.
+        if self._update_launch_pending or self._quitting:
             event.accept()
             return
         behavior = self.runtime.config.close_behavior
@@ -4666,6 +4689,29 @@ class MainWindow(QMainWindow):
             self.hide_to_tray()
             return
         if behavior == "exit":
+            # Запомненный выбор «Закрывать приложение». Если прямо сейчас
+            # идёт обновление/операция — сначала предупреждаем (раньше
+            # приложение просто мгновенно умирало, что выглядело как падение).
+            if self._runtime_busy():
+                event.ignore()
+                if self._update_prep_running:
+                    self.show_confirm(
+                        "Идёт обновление приложения",
+                        "Сейчас скачивается обновление приложения.\nВыйти и прервать установку обновления?",
+                        yes_text="Выйти",
+                        no_text="Отмена",
+                        on_yes=lambda _remember: self.quit_application(force=True),
+                    )
+                    return
+                self.show_confirm(
+                    "Идёт обновление",
+                    "Сейчас выполняется обновление списка прокси или другая операция.\n"
+                    "Выйти и прервать её?",
+                    yes_text="Выйти",
+                    no_text="Отмена",
+                    on_yes=lambda _remember: self.quit_application(force=True),
+                )
+                return
             self.quit_application(force=True)
             event.accept()
             return
@@ -4691,20 +4737,67 @@ class MainWindow(QMainWindow):
         else:
             self.quit_application(force=True)
 
-    def _shutdown_runtime(self) -> None:
+    def _shutdown_runtime(self, *, fast: bool = False) -> None:
         if self._runtime_shutdown_done:
             return
         self._runtime_shutdown_done = True
         self.refresh_cancel_event.set()
+        # Даём потоку обновления время на мягкую отмену (пробы прерываются
+        # cancel-событием), чтобы не убивать процесс посреди записи списков.
+        # В режиме обновления приложения ждём совсем недолго: скрипт
+        # обновления ждёт нашего выхода (до 30 секунд), но чем быстрее
+        # закроемся — тем быстрее начнётся установка.
+        thread = getattr(self, "_refresh_thread", None)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=0.5 if fast else 2.0)
         with contextlib.suppress(Exception):
-            self.runtime.shutdown()
+            self.runtime.shutdown(fast=fast)
 
     def quit_application(self, *, force: bool = False) -> None:
+        if self._quitting:
+            return
         self._quitting = True
-        self._shutdown_runtime()
+        # Финальный слив буфера логов (напрямую, мимо гварда _drain).
+        with contextlib.suppress(Exception):
+            with self._log_buffer_lock:
+                chunk = self._log_buffer
+                self._log_buffer = []
+            for line in chunk:
+                self._append_log(line)
+        # Останавливаем таймеры: после начала выхода никто не должен
+        # трогать виджеты и слать новые события.
+        for timer_name in ("snapshot_timer", "log_drain_timer", "tray_watchdog_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                with contextlib.suppress(Exception):
+                    timer.stop()
+        with contextlib.suppress(Exception):
+            self._close_alert_overlay()
+        if self._update_launch_pending:
+            # Режим обновления: окно убираем сразу — должно быть видно,
+            # что приложение закрылось для установки, а не «зависло».
+            with contextlib.suppress(Exception):
+                self.hide()
+        self._shutdown_runtime(fast=self._update_launch_pending)
         with contextlib.suppress(Exception):
             self.tray.hide()
-        QApplication.instance().quit()
+        with contextlib.suppress(Exception):
+            self.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+        if force:
+            # Раньше здесь стоял мгновенный os._exit(0): процесс умирал
+            # без чистого выхода из цикла событий — со стороны это выглядело
+            # как «падение» (мог остаться значок в трее, окно исчезало
+            # мгновенно). Теперь даём циклу событий HARD_EXIT_DELAY_SEC
+            # на чистый выход; если процесс по какой-то причине завис —
+            # жёсткое завершение гарантированно убьёт его (это нужно
+            # установщику/обновлению, чтобы exe не остался заблокирован).
+            killer = threading.Timer(HARD_EXIT_DELAY_SEC, os._exit, args=(0,))
+            killer.daemon = True
+            killer.start()
+
 
 
 def main() -> None:
@@ -4714,12 +4807,30 @@ def main() -> None:
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
 
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    channel = "MTProxyAutoSwitch.Activate"
     single_instance_handle = _acquire_single_instance()
     if single_instance_handle is None:
-        QMessageBox.warning(None, APP_NAME, "Приложение уже запущено.")
+        socket = QLocalSocket()
+        socket.connectToServer(channel)
+        if not socket.waitForConnected(700):
+            QMessageBox.warning(None, APP_NAME, "Приложение уже запущено.")
+        else:
+            socket.disconnectFromServer()
         return
 
     window = MainWindow()
+    if sys.platform == "win32":
+        server = QLocalServer(window)
+        server.setSocketOptions(QLocalServer.UserAccessOption)
+        def activate():
+            while server.hasPendingConnections():
+                peer = server.nextPendingConnection()
+                peer.close()
+                peer.deleteLater()
+            window.show_from_tray()
+        server.newConnection.connect(activate)
+        server.listen(channel)
     window.show()
     try:
         sys.exit(app.exec())

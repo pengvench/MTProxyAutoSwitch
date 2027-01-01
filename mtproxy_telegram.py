@@ -40,25 +40,6 @@ PROXY_URL_RE = re.compile(
 )
 
 DEFAULT_MEDIA_CHANNELS = ["telegram", "durov", "TelegramTips"]
-DEFAULT_TELEGRAM_SOURCE_URLS = [
-    "https://t.me/strbypass/237103",
-    "https://t.me/telemtrs/16160",
-    "https://t.me/telemtfreeproxy",
-    "https://t.me/mtpro_xyz",
-    "https://t.me/ProxyFree_Ru",
-    "https://t.me/ProxyMTProto",
-    "https://t.me/LowiKForum/10805",
-    "https://t.me/urlsources/5",
-    "https://t.me/urlsources/6",
-    "https://t.me/TProxyRU",
-    "https://t.me/noWhiteListBlock",
-    "https://t.me/ProxyFreeMTProto",
-    "https://t.me/vpn4everyone/10",
-    "https://t.me/freeinternet_byMygalaru/16",
-    "https://t.me/telegram",
-    "https://t.me/AccarMTProto",
-    "https://t.me/kfwlforum/8",
-]
 DEFAULT_AUTH_TIMEOUT = 20.0
 DEFAULT_THREAD_TOTAL_TIMEOUT = 90.0
 DEFAULT_THREAD_REQUEST_TIMEOUT = 12.0
@@ -172,6 +153,8 @@ def normalize_telegram_phone(phone: str) -> str:
     if not digits:
         return raw_value
 
+    if raw_value.startswith("+"):
+        return "+" + digits
     if len(digits) == 11 and digits[0] in {"7", "8"}:
         return f"+7{digits[1:]}"
     if len(digits) == 10 and digits[0] == "9":
@@ -280,8 +263,10 @@ async def get_auth_status(
             "session_exists": config.session_path.exists(),
         }
     finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
+        try:
+            _save_session(config.session_path, client)
+        finally:
+            await _disconnect_quietly(client)
 
 
 async def request_login_code(
@@ -329,14 +314,7 @@ async def request_login_code(
                                     api_phone,
                                     config.api_id,
                                     config.api_hash,
-                                    types.CodeSettings(
-                                        allow_flashcall=False,
-                                        current_number=False,
-                                        allow_app_hash=False,
-                                        allow_missed_call=False,
-                                        allow_firebase=False,
-                                        unknown_number=False,
-                                    ),
+                                    types.CodeSettings(),
                                 )
                             ),
                             DEFAULT_AUTH_TIMEOUT,
@@ -391,8 +369,10 @@ async def request_login_code(
             request_phone=api_phone,
         )
     finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
+        try:
+            _save_session(config.session_path, client)
+        finally:
+            await _disconnect_quietly(client)
 
 
 async def complete_login(
@@ -400,7 +380,7 @@ async def complete_login(
     *,
     phone: str,
     code: str,
-    phone_code_hash: str,
+    phone_code_hash: str | None,
     password: str = "",
     upstream_proxy: ProxyRecord | None = None,
 ) -> dict[str, Any]:
@@ -410,18 +390,18 @@ async def complete_login(
     try:
         await _await_timeout(client.connect(), DEFAULT_AUTH_TIMEOUT, "connect")
         try:
-            await _await_timeout(
-                client.sign_in(phone=normalized_phone, code=code, phone_code_hash=phone_code_hash),
-                DEFAULT_AUTH_TIMEOUT,
-                "sign_in",
-            )
-        except errors.SessionPasswordNeededError:
-            if not password.strip():
-                return {"authorized": False, "password_required": True}
-            try:
+            if phone_code_hash is not None:
+                try:
+                    await _await_timeout(
+                        client.sign_in(phone=normalized_phone, code=code, phone_code_hash=phone_code_hash),
+                        DEFAULT_AUTH_TIMEOUT, "sign_in",
+                    )
+                except errors.SessionPasswordNeededError:
+                    return {"authorized": False, "password_required": True}
+            else:
+                if not password:
+                    return {"authorized": False, "password_required": True}
                 await _await_timeout(client.sign_in(password=password), DEFAULT_AUTH_TIMEOUT, "password_sign_in")
-            except errors.PasswordHashInvalidError as exc:
-                raise _telegram_user_error("Неверный пароль 2FA.") from exc
         except errors.PhoneCodeInvalidError as exc:
             raise _telegram_user_error("Неверный код подтверждения.") from exc
         except errors.PhoneCodeExpiredError as exc:
@@ -450,8 +430,10 @@ async def complete_login(
             "phone": getattr(me, "phone", "") or "",
         }
     finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
+        try:
+            _save_session(config.session_path, client)
+        finally:
+            await _disconnect_quietly(client)
 
 
 async def logout(
@@ -463,139 +445,10 @@ async def logout(
     client = build_client(config, upstream_proxy=upstream_proxy, timeout=DEFAULT_AUTH_TIMEOUT)
     try:
         await _await_timeout(client.connect(), DEFAULT_AUTH_TIMEOUT, "connect")
-        try:
-            await _await_timeout(client.log_out(), DEFAULT_AUTH_TIMEOUT, "logout")
-        except Exception:
-            pass
+        if await client.is_user_authorized() and not await _await_timeout(client.log_out(), DEFAULT_AUTH_TIMEOUT, "logout"):
+            raise RuntimeError("logout_failed")
+        _delete_session(config.session_path)
     finally:
-        try:
-            await _disconnect_quietly(client)
-        finally:
-            _delete_session(config.session_path)
-
-
-async def collect_thread_proxies(
-    thread_url: str,
-    config: TelegramAuthConfig,
-    *,
-    upstream_proxy: ProxyRecord | None = None,
-    log_sink: Any | None = None,
-    total_timeout: float = DEFAULT_THREAD_TOTAL_TIMEOUT,
-    request_timeout: float = DEFAULT_THREAD_REQUEST_TIMEOUT,
-    max_messages: int = DEFAULT_THREAD_MAX_MESSAGES,
-    max_proxies: int = DEFAULT_SOURCE_MAX_PROXIES,
-    max_age_days: int = DEFAULT_SOURCE_MAX_AGE_DAYS,
-    event_sink: Any | None = None,
-    cancel_event: threading.Event | None = None,
-) -> list[ProxyRecord]:
-    _ensure_auth_config(config)
-    username, thread_id = parse_thread_url(thread_url)
-    source_url = thread_url.strip()
-    client = build_client(config, upstream_proxy=upstream_proxy, timeout=request_timeout)
-    registry: dict[tuple[str, int, str], ProxyRecord] = {}
-    deadline = time.perf_counter() + max(5.0, float(total_timeout))
-    cutoff_dt = _source_cutoff_datetime(max_age_days)
-    scanned_messages = 0
-    timed_out = False
-    hit_limit = False
-    hit_age_limit = False
-    hit_proxy_limit = False
-
-    _emit_progress(
-        event_sink,
-        "telegram_source_started",
-        source=source_url,
-        index=1,
-        total=1,
-        max_age_days=max_age_days,
-    )
-
-    try:
-        await _await_timeout(client.connect(), _remaining(deadline, request_timeout), "connect")
-        if not await _await_timeout(client.is_user_authorized(), _remaining(deadline, request_timeout), "auth_status"):
-            raise RuntimeError("telegram_session_not_authorized")
-
-        entity = await _await_timeout(client.get_entity(username), _remaining(deadline, request_timeout), "get_entity")
-        root_message = await _await_timeout(
-            client.get_messages(entity, ids=thread_id),
-            _remaining(deadline, request_timeout),
-            "get_root_message",
-        )
-        if root_message is not None and not _message_is_older_than(root_message, cutoff_dt):
-            hit_proxy_limit = _register_proxies_from_message(registry, root_message, source_url, max_proxies=max_proxies)
-
-        iterator = client.iter_messages(entity, reply_to=thread_id, limit=None)
-        while True:
-            _raise_if_cancelled(cancel_event)
-            if time.perf_counter() >= deadline:
-                timed_out = True
-                break
-            if scanned_messages >= max_messages:
-                hit_limit = True
-                break
-            if max_proxies > 0 and len(registry) >= max_proxies:
-                hit_proxy_limit = True
-                break
-            try:
-                message = await _await_timeout(
-                    iterator.__anext__(),
-                    _remaining(deadline, request_timeout),
-                    "iter_messages",
-                )
-            except StopAsyncIteration:
-                break
-            if _message_is_older_than(message, cutoff_dt):
-                hit_age_limit = True
-                break
-            scanned_messages += 1
-            if _register_proxies_from_message(registry, message, source_url, max_proxies=max_proxies):
-                hit_proxy_limit = True
-                break
-            if log_sink is not None and scanned_messages % THREAD_PROGRESS_EVERY == 0:
-                log_sink(
-                    f"[thread] scanned={scanned_messages} proxies={len(registry)} "
-                    f"source={thread_url}"
-                )
-            if scanned_messages % THREAD_PROGRESS_EVERY == 0:
-                _emit_progress(
-                    event_sink,
-                    "telegram_source_progress",
-                    source=source_url,
-                    index=1,
-                    total=1,
-                    scanned_messages=scanned_messages,
-                    proxy_count=len(registry),
-                    max_age_days=max_age_days,
-                )
-
-        if log_sink is not None:
-            suffix = ""
-            if timed_out:
-                suffix = f" partial_timeout_after={scanned_messages}"
-            elif hit_limit:
-                suffix = f" partial_limit={max_messages}"
-            elif hit_proxy_limit:
-                suffix = f" proxy_limit={max_proxies}"
-            elif hit_age_limit:
-                suffix = f" age_limit={max_age_days}d"
-            log_sink(f"[thread] {thread_url} -> {len(registry)} proxies{suffix}")
-        _emit_progress(
-            event_sink,
-            "telegram_source_finished",
-            source=source_url,
-            index=1,
-            total=1,
-            scanned_messages=scanned_messages,
-            proxy_count=len(registry),
-            timed_out=timed_out,
-            hit_limit=hit_limit,
-            hit_proxy_limit=hit_proxy_limit,
-            hit_age_limit=hit_age_limit,
-            max_age_days=max_age_days,
-        )
-        return sorted(registry.values(), key=lambda item: item.url)
-    finally:
-        _save_session(config.session_path, client)
         await _disconnect_quietly(client)
 
 
@@ -817,8 +670,10 @@ async def collect_telegram_source_proxies(
         )
         return sorted(registry.values(), key=lambda item: item.url)
     finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
+        try:
+            _save_session(config.session_path, client)
+        finally:
+            await _disconnect_quietly(client)
 
 
 async def collect_telegram_sources_proxies(
@@ -1020,116 +875,10 @@ async def deep_media_probe(
             round((time.perf_counter() - started_at) * 1000.0, 2),
         )
     finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
-
-
-async def light_media_probe(
-    proxy: ProxyRecord,
-    config: TelegramAuthConfig,
-    *,
-    channels: list[str] | None = None,
-) -> MediaProbeResult:
-    _ensure_auth_config(config)
-    started_at = time.perf_counter()
-    client = build_client(config, upstream_proxy=proxy, timeout=10.0)
-    sample_channels = channels or list(DEFAULT_MEDIA_CHANNELS[:2])
-    deadline = time.perf_counter() + 18.0
-
-    try:
-        await _await_timeout(client.connect(), _remaining(deadline, 10.0), "connect")
-        if not await _await_timeout(client.is_user_authorized(), _remaining(deadline, 6.0), "auth_status"):
-            return MediaProbeResult(proxy.key, None, "session_not_authorized", None)
-
-        video_samples, aux_samples = await _collect_media_probe_samples(
-            client,
-            sample_channels,
-            deadline=deadline,
-            target_videos=LIGHT_MEDIA_TARGET_VIDEOS,
-            target_aux=MEDIA_PROBE_AUX_TARGET,
-            per_channel_limit=24,
-        )
-        if not video_samples:
-            return MediaProbeResult(proxy.key, None, "no_video_samples_found", None)
-
-        video_downloads_kbps: list[float] = []
-        video_kinds: list[str] = []
-        for message, media_kind in video_samples:
-            elapsed_ms, downloaded, note = await _download_sample_bytes(
-                client,
-                message,
-                max_bytes=LIGHT_MEDIA_DOWNLOAD_SAMPLE_BYTES,
-                timeout=_remaining(deadline, 8.0),
-            )
-            if note == "dpi_16_20kb_suspected":
-                return MediaProbeResult(
-                    proxy.key,
-                    0.0,
-                    f"{media_kind} dpi_16_20kb_suspected",
-                    round((time.perf_counter() - started_at) * 1000.0, 2),
-                )
-            if downloaded <= 0:
-                continue
-            video_downloads_kbps.append(_rate_kbps(downloaded, elapsed_ms))
-            video_kinds.append(media_kind)
-        if not video_downloads_kbps:
-            return MediaProbeResult(proxy.key, None, "video_download_failed", None)
-
-        aux_rates: list[tuple[str, float]] = []
-        for message, media_kind in aux_samples:
-            aux_elapsed_ms, aux_downloaded, aux_note = await _download_sample_bytes(
-                client,
-                message,
-                max_bytes=160 * 1024,
-                timeout=_remaining(deadline, 5.0),
-            )
-            if aux_note == "dpi_16_20kb_suspected":
-                return MediaProbeResult(
-                    proxy.key,
-                    0.0,
-                    f"{media_kind} dpi_16_20kb_suspected",
-                    round((time.perf_counter() - started_at) * 1000.0, 2),
-                )
-            if aux_downloaded > 0:
-                aux_rates.append((media_kind, _rate_kbps(aux_downloaded, aux_elapsed_ms)))
-
-        upload_elapsed_ms, uploaded = await _upload_video_probe_sample(
-            client,
-            size_bytes=LIGHT_MEDIA_UPLOAD_SAMPLE_BYTES,
-            timeout=_remaining(deadline, 7.0),
-        )
-        upload_kbps = _rate_kbps(uploaded, upload_elapsed_ms)
-        score = _score_hybrid_media_probe(
-            video_downloads_kbps=video_downloads_kbps,
-            upload_kbps=upload_kbps,
-            aux_downloads_kbps=[rate for _kind, rate in aux_rates],
-            expected_video_samples=LIGHT_MEDIA_TARGET_VIDEOS,
-        )
-
-        return MediaProbeResult(
-            proxy.key,
-            score,
-            _format_hybrid_probe_note(
-                video_kinds=video_kinds,
-                video_downloads_kbps=video_downloads_kbps,
-                upload_kbps=upload_kbps,
-                aux_rates=aux_rates,
-            ),
-            round((time.perf_counter() - started_at) * 1000.0, 2),
-            upload_kbps=upload_kbps,
-            download_kbps=min(video_downloads_kbps) if video_downloads_kbps else None,
-            aux_kbps=aux_rates[0][1] if aux_rates else None,
-        )
-    except Exception as exc:
-        return MediaProbeResult(
-            proxy.key,
-            None,
-            _probe_failure_note(exc, "light_media"),
-            round((time.perf_counter() - started_at) * 1000.0, 2),
-        )
-    finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
+        try:
+            _save_session(config.session_path, client)
+        finally:
+            await _disconnect_quietly(client)
 
 
 async def _collect_media_probe_samples(
@@ -1202,11 +951,13 @@ async def send_proxy_list_to_saved_messages(
             chunks.append(current)
 
         for chunk in chunks:
-            await _await_timeout(client.send_message("me", chunk), DEFAULT_AUTH_TIMEOUT, "send_chunk")
+            await _await_timeout(client.send_message("me", chunk, link_preview=False, parse_mode=None), DEFAULT_AUTH_TIMEOUT, "send_chunk")
         return {"sent": len(unique_urls), "messages": len(chunks)}
     finally:
-        _save_session(config.session_path, client)
-        await _disconnect_quietly(client)
+        try:
+            _save_session(config.session_path, client)
+        finally:
+            await _disconnect_quietly(client)
 
 
 def _ensure_auth_config(config: TelegramAuthConfig) -> None:
@@ -1554,23 +1305,27 @@ def _load_session(path: Path) -> StringSession:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         return StringSession()
+    payload = _decrypt_session_blob(path, path.read_bytes())
+    return StringSession(payload.decode("utf-8"))
+
+
+def store_private(path: Path, payload: bytes) -> None:
+    import os, tempfile
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    encrypted = _encrypt_session_blob(path, payload)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        f.write(encrypted)
     try:
-        encrypted = path.read_bytes()
-        payload = _decrypt_session_blob(path, encrypted)
-        session_string = payload.decode("utf-8").strip()
-        return StringSession(session_string)
-    except Exception:
-        return StringSession()
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _save_session(path: Path, client: TelegramClient) -> None:
-    with contextlib.suppress(Exception):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        session_string = StringSession.save(client.session) or ""
-        protected = _encrypt_session_blob(path, session_string.encode("utf-8"))
-        path.write_bytes(protected)
-        _hide_windows_path(path.parent)
-        _hide_windows_path(path)
+    value = StringSession.save(client.session)
+    if value:
+        store_private(path, value.encode("utf-8"))
 
 
 def _delete_session(path: Path) -> None:
@@ -1587,6 +1342,9 @@ def _hide_windows_path(path: Path) -> None:
 def _encrypt_session_blob(path: Path, payload: bytes) -> bytes:
     if win32crypt is not None:
         return win32crypt.CryptProtectData(payload, "telegram-session", None, None, None, 0)
+    import sys
+    if sys.platform == "win32":
+        raise RuntimeError("Windows DPAPI unavailable")
     return _fernet_for_path(path).encrypt(payload)
 
 
@@ -1603,7 +1361,9 @@ def _fernet_for_path(path: Path) -> Fernet:
         key = key_path.read_bytes().strip()
     else:
         key = Fernet.generate_key()
-        key_path.write_bytes(key)
+        import os
+        with os.fdopen(os.open(key_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as out:
+            out.write(key)
         _hide_windows_path(key_path.parent)
         _hide_windows_path(key_path)
     return Fernet(key)

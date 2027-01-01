@@ -634,6 +634,11 @@ class ProxyPool:
                         "live_latency_ms": state.counters.live_latency_ms,
                         "connect_latency_ms": state.counters.connect_latency_ms,
                         "success_rate": state.outcome.success_rate,
+                        # Проверки через DC Telegram + медиа (система SubGenerator).
+                        "telegram_score": getattr(state.outcome, "telegram_score", 0.0) or 0.0,
+                        "dc_connect_ms": getattr(state.outcome, "dc_connect_ms", None),
+                        "probe_media_kbps": getattr(state.outcome, "media_kbps", None),
+                        "jitter_ms": getattr(state.outcome, "jitter_ms", None),
                         "runtime_success_rate": state.runtime_success_rate,
                         "selected_count": state.counters.selected_count,
                         "active_connections": state.counters.active_connections,
@@ -1514,7 +1519,7 @@ def _build_upstream_header(secret: bytes, dc_idx: int, proto_tag: bytes) -> tupl
 
 def _normalize_proxy_secret(secret: str) -> bytes:
     normalized = secret.strip().lower()
-    if normalized.startswith(("dd", "ee")):
+    if len(normalized) > 32 and normalized.startswith(("dd", "ee")):
         normalized = normalized[2:]
     raw = bytes.fromhex(normalized)
     return raw[:16]
